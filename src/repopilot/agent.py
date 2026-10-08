@@ -14,12 +14,19 @@ SYSTEM_PROMPT = (
 )
 
 
+@dataclass(frozen=True)
+class Verification:
+    command: str
+    observation: Observation
+
+
 @dataclass
 class RunResult:
     status: str
     steps: int
     messages: list[dict]
     summary: str = ""
+    verification: Verification | None = None
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
