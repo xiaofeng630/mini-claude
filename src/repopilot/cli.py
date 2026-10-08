@@ -23,6 +23,7 @@ def main(
     api_key = getpass("Model API key: ")
     if not api_key:
         raise typer.BadParameter("API key cannot be empty")
+    typer.echo(f"Project directory: {repo}")
     result = Agent(LitellmModel(model, api_base, api_key), LocalEnvironment(repo), step_limit).run(task)
     typer.echo(f"Status: {result.status}; steps: {result.steps}")
     if result.summary:
