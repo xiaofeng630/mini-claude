@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repopilot"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["litellm>=1.75.5,!=1.82.7,!=1.82.8", "typer>=0.9"]
+
+[project.scripts]
+repopilot = "repopilot.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
