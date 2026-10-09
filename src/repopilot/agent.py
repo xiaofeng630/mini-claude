@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from repopilot.environment import LocalEnvironment, Observation
+from repopilot.git import GitChanges
 from repopilot.model import FinishReply, LitellmModel, ModelFormatError
 
 
@@ -27,6 +28,7 @@ class RunResult:
     messages: list[dict]
     summary: str = ""
     verification: Verification | None = None
+    git_changes: GitChanges | None = None
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

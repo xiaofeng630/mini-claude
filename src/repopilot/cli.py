@@ -5,6 +5,7 @@ import typer
 
 from repopilot.agent import Agent, Verification
 from repopilot.environment import LocalEnvironment
+from repopilot.git import GitChanges, capture_git
 from repopilot.model import LitellmModel
 
 
@@ -25,6 +26,7 @@ def main(
     if not api_key:
         raise typer.BadParameter("API key cannot be empty")
     typer.echo(f"Project directory: {repo}")
+    git_before = capture_git(repo)
     environment = LocalEnvironment(repo)
     result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task)
     typer.echo(f"Status: {result.status}; steps: {result.steps}")
@@ -35,6 +37,10 @@ def main(
         result.verification = Verification(verify, environment.execute(verify))
         returncode = result.verification.observation.returncode
         typer.echo(f"Verification: {'passed' if returncode == 0 else 'failed'} (returncode: {returncode})")
+    git_after = capture_git(repo)
+    if git_after is not None:
+        result.git_changes = GitChanges(git_before, git_after)
+        typer.echo(f"Git status after run:\n{git_after.status.rstrip() or '(clean)'}")
     if output is not None:
         result.save(output)
         typer.echo(f"Saved run: {output}")
