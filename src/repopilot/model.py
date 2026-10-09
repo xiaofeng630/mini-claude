@@ -1,4 +1,5 @@
 import json
+import time
 from dataclasses import dataclass, field
 
 import litellm
@@ -75,11 +76,18 @@ class LitellmModel:
     api_key: str = field(repr=False)
 
     def query(self, messages: list[dict]) -> ModelReply | FinishReply:
-        response = litellm.completion(
-            model=self.model_name,
-            api_base=self.api_base,
-            api_key=self.api_key,
-            messages=messages,
-            tools=[BASH_TOOL, FINISH_TOOL],
-        )
-        return parse_reply(response.choices[0].message.model_dump(mode="json", exclude_none=True))
+        for attempt in range(3):
+            try:
+                response = litellm.completion(
+                    model=self.model_name,
+                    api_base=self.api_base,
+                    api_key=self.api_key,
+                    messages=messages,
+                    tools=[BASH_TOOL, FINISH_TOOL],
+                )
+            except (litellm.APIConnectionError, litellm.InternalServerError):
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+            else:
+                return parse_reply(response.choices[0].message.model_dump(mode="json", exclude_none=True))
