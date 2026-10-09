@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RepoPilot · Coding Agent</title>
+  <script>if (location.protocol === 'file:') location.replace('http://127.0.0.1:8765/')</script>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-icon">◆</span><span>RepoPilot<small>CODING AGENT</small></span></div>
+      <div class="nav active"><span>▤</span> 工作台</div>
+      <div class="sidebar-note"><span class="live-dot"></span> 本机运行<br><small>每条命令由你决定是否执行</small></div>
+    </aside>
+    <main>
+      <header>
+        <div><div class="eyebrow">LOCAL AGENT WORKSPACE</div><h1>让代码修复过程一目了然</h1><p>选择仓库，描述任务，逐步审查 Agent 的操作。</p></div>
+        <div class="header-chip">● &nbsp; 127.0.0.1</div>
+      </header>
+      <div class="layout">
+        <section class="card setup">
+          <div class="card-title"><div><span class="kicker">01 / NEW RUN</span><h2>创建任务</h2></div><span class="small-badge">本机仓库</span></div>
+          <form id="run-form">
+            <label>项目目录<input id="repo" required placeholder="/Users/you/Projects/my-project" /></label>
+            <label>任务描述<textarea id="task" required rows="5" placeholder="说明要修复的问题、预期行为和限制条件"></textarea></label>
+            <div class="two-cols"><label>模型<input id="model" required value="openai/kimi-k2.6" /></label><label>最大步数<input id="step-limit" type="number" min="1" max="100" value="12" /></label></div>
+            <label>API 地址<input id="api-base" required value="https://api.moonshot.cn/v1" /></label>
+            <label>API Key<input id="api-key" required type="password" autocomplete="off" placeholder="仅用于本次请求" /></label>
+            <details><summary>验证与提交选项</summary><div class="advanced"><label>独立验证命令<input id="verify" placeholder="例如 python tests/test_api.py" /><small>Agent 完成时自动运行。</small></label><label>自动提交说明<input id="commit" placeholder="留空则不自动提交" /><small>只适用于已有提交且工作区干净的 Git 仓库。</small></label></div></details>
+            <button class="primary" id="start-button" type="submit">▶ &nbsp; 开始任务</button>
+            <p class="form-hint">页面不会主动保存 API Key。请只选择你愿意让 Agent 操作的仓库。</p>
+          </form>
+        </section>
+        <section class="workspace">
+          <div class="metrics"><div><span>当前状态</span><strong id="status">未开始</strong></div><div><span>执行步骤</span><strong id="steps">0</strong></div><div><span>验证结果</span><strong id="verification">—</strong></div></div>
+          <div id="error" class="error hidden"></div>
+          <section id="approval" class="approval hidden"><div class="approval-head"><span class="pulse"></span><strong>等待你批准命令</strong></div><pre id="pending-command"></pre><div class="approval-actions"><button id="approve-button" class="primary">批准执行</button><input id="reject-reason" placeholder="拒绝原因（可选）" /><button id="reject-button" class="secondary">拒绝</button></div></section>
+          <section class="card timeline-card"><div class="card-title"><div><span class="kicker">02 / LIVE TRACE</span><h2>执行过程</h2></div><button id="cancel-button" class="text-button hidden">停止任务</button></div><div id="timeline" class="timeline"><div class="empty"><span>⌁</span><strong>等待任务开始</strong><p>Agent 的命令、输出和验证结果会显示在这里。</p></div></div></section>
+          <section id="result-card" class="card result-card hidden"><div class="card-title"><div><span class="kicker">03 / RESULT</span><h2>运行结果</h2></div></div><p id="summary"></p><div id="result-meta"></div><details open><summary>Git diff</summary><pre id="patch"></pre></details><small id="output-path"></small></section>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
 
 from repopilot.environment import LocalEnvironment, Observation
 from repopilot.git import GitChanges
@@ -46,6 +47,8 @@ class Agent:
     model: LitellmModel
     environment: LocalEnvironment
     step_limit: int = 8
+    approve: Callable[[str], str] | None = None
+    on_event: Callable[[dict], None] | None = None
 
     def run(self, task: str, verify: str | None = None, output: Path | None = None) -> RunResult:
         if self.step_limit < 1:
@@ -78,6 +81,8 @@ class Agent:
                         {"role": "user", "content": f"Invalid response: {error}. Call bash or finish exactly once."}
                     )
                     print("Model response had no valid tool call; asking it to retry.")
+                    if self.on_event:
+                        self.on_event({"type": "model_error", "step": step, "message": str(error)})
                     result.steps = step
                     checkpoint()
                     continue
@@ -91,6 +96,10 @@ class Agent:
                         return result
                     print(f"Verification command: {verify}")
                     result.verification = Verification(verify, self.environment.execute(verify))
+                    if self.on_event:
+                        self.on_event({"type": "verification", "step": step,
+                                       "command": verify, "output": result.verification.observation.output,
+                                       "returncode": result.verification.observation.returncode})
                     if result.verification.observation.returncode == 0:
                         result.status = "submitted"
                         result.steps = step
@@ -112,7 +121,9 @@ class Agent:
                     checkpoint()
                     continue
                 print(f"\nStep {step}: {reply.command}")
-                rejection = input("Press Enter to run, or type a reason to reject: ").strip()
+                if self.on_event:
+                    self.on_event({"type": "command", "step": step, "command": reply.command})
+                rejection = (self.approve(reply.command) if self.approve else input("Press Enter to run, or type a reason to reject: ")).strip()
                 observation = (
                     Observation(f"Command rejected by user: {rejection}", -1)
                     if rejection
@@ -120,6 +131,9 @@ class Agent:
                 )
                 if not rejection:
                     result.verification = None
+                if self.on_event:
+                    self.on_event({"type": "observation", "step": step, "output": observation.output,
+                                   "returncode": observation.returncode})
                 messages.append(
                     {
                         "role": "tool",
@@ -136,6 +150,10 @@ class Agent:
             if verify is not None and result.verification is None:
                 print(f"Verification command: {verify}")
                 result.verification = Verification(verify, self.environment.execute(verify))
+                if self.on_event:
+                    self.on_event({"type": "verification", "step": result.steps,
+                                   "command": verify, "output": result.verification.observation.output,
+                                   "returncode": result.verification.observation.returncode})
             result.status = "step_limit"
             checkpoint()
             return result
