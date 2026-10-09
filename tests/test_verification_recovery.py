@@ -35,11 +35,10 @@ if len(sys.argv) == 2:
     (repo / "value.txt").write_text("broken")
     (repo / "test_value.py").write_text("from pathlib import Path\nassert Path('value.txt').read_text() == 'fixed'\nprint('PASS')\n")
     verify = f"{sys.executable} test_value.py"
-    result = Agent(ScriptedModel(), LocalEnvironment(repo), 3).run("修复 value.txt", verify)
+    result = Agent(ScriptedModel(), LocalEnvironment(repo), 3).run("修复 value.txt", verify, repo / "run.json")
     assert result.status == "submitted" and result.steps == 3
     assert result.verification is not None and result.verification.observation.output == "PASS\n"
     assert (repo / "value.txt").read_text() == "fixed"
-    result.save(repo / "run.json")
 
     (repo / "value.txt").write_text("broken")
     limited = Agent(ScriptedModel(), LocalEnvironment(repo), 1).run("修复 value.txt", verify)

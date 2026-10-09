@@ -19,10 +19,12 @@ def main(
     model: str = typer.Option("openai/kimi-k2.6", "--model"),
     api_base: str = typer.Option("https://api.moonshot.cn/v1", "--api-base"),
     step_limit: int = typer.Option(8, "--step-limit", min=1),
-    output: Path | None = typer.Option(None, "--output", help="Save the run as JSON"),
+    output: Path | None = typer.Option(None, "--output", help="Save run checkpoints outside the project directory"),
     verify: str | None = typer.Option(None, "--verify", help="Check completion and return failures to the agent"),
     commit: str | None = typer.Option(None, "--commit", help="Commit successful changes with this message"),
 ) -> None:
+    if output is not None and output.resolve().is_relative_to(repo):
+        raise typer.BadParameter("Save --output outside --repo to keep run records separate from project changes")
     git_before = capture_git(repo)
     if commit is not None:
         if not commit.strip():
@@ -31,14 +33,12 @@ def main(
             raise typer.BadParameter("--commit requires a clean Git repository with an existing commit")
         if git_root(repo) != repo:
             raise typer.BadParameter("--commit requires --repo to be the Git repository root")
-        if output is not None and output.resolve().is_relative_to(repo):
-            raise typer.BadParameter("Save --output outside --repo when using --commit")
     api_key = getpass("Model API key: ")
     if not api_key:
         raise typer.BadParameter("API key cannot be empty")
     typer.echo(f"Project directory: {repo}")
     environment = LocalEnvironment(repo)
-    result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task, verify)
+    result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task, verify, output)
     typer.echo(f"Status: {result.status}; steps: {result.steps}")
     if result.summary:
         typer.echo(f"Summary:\n{result.summary}")

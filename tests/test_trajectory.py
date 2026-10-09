@@ -22,4 +22,5 @@ with TemporaryDirectory() as directory:
     assert saved["steps"] == 2
     assert saved["messages"] == run.messages
     assert saved["summary"] == run.summary
+    assert not path.with_name(f"{path.name}.tmp").exists()
     print(path.read_text())
