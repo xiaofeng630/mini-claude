@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from repopilot.agent import Agent
+from repopilot.agent import Agent, RunResult
 from repopilot.environment import LocalEnvironment
 from repopilot.git import GitChanges, GitSnapshot, capture_git, commit_git, git_root
 from repopilot.model import LitellmModel
@@ -21,7 +21,8 @@ ASSETS = Path(__file__).parent / "web_ui"
 
 class StartRequest(BaseModel):
     repo: Path
-    task: str = Field(min_length=1)
+    task: str = ""
+    resume: Path | None = None
     model: str = "openai/kimi-k2.6"
     api_base: str = "https://api.moonshot.cn/v1"
     api_key: str = Field(min_length=1)
@@ -45,6 +46,7 @@ class RunSession:
     repo: Path
     task: str
     output: Path
+    steps: int = 0
     status: str = "running"
     events: list[dict] = field(default_factory=list)
     pending: str | None = None
@@ -57,7 +59,7 @@ class RunSession:
         with self.condition:
             return {
                 "id": self.id, "repo": str(self.repo), "task": self.task,
-                "status": self.status, "events": self.events.copy(),
+                "status": self.status, "steps": self.steps, "events": self.events.copy(),
                 "pending": self.pending, "result": self.result,
                 "output": str(self.output),
             }
@@ -67,6 +69,7 @@ class RunSession:
             if self.cancelled:
                 raise RunCancelled()
             self.events.append(event)
+            self.steps = max(self.steps, event["step"])
 
     def approve(self, command: str) -> str:
         with self.condition:
@@ -104,6 +107,7 @@ class RunSession:
     def finish(self, status: str, result: dict) -> None:
         with self.condition:
             self.status = status
+            self.steps = result.get("steps", self.steps)
             self.pending = None
             self.result = result
 
@@ -119,6 +123,24 @@ class RunManager:
         repo = request.repo.expanduser().resolve()
         if not repo.is_dir():
             raise ValueError("Project directory does not exist")
+        resume = request.resume.expanduser().resolve() if request.resume else None
+        steps = 0
+        if resume is not None:
+            try:
+                saved, task, verify = RunResult.load_for_resume(resume, repo)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise ValueError(f"Cannot resume run: {error}") from error
+            if request.task and request.task != task:
+                raise ValueError("Task differs from the saved run")
+            if request.verify and request.verify != verify:
+                raise ValueError("Verification command differs from the saved run")
+            if request.commit:
+                raise ValueError("Automatic commit is unavailable when resuming")
+            steps = saved.steps
+        else:
+            if not request.task.strip():
+                raise ValueError("Task cannot be empty")
+            task, verify = request.task, request.verify
         output = Path.home() / ".repopilot" / "runs" / f"{uuid4().hex[:12]}.json"
         if output.is_relative_to(repo):
             raise ValueError("Run records must be saved outside the project directory")
@@ -130,18 +152,19 @@ class RunManager:
             if self.current_id and self.sessions[self.current_id].status in {"running", "waiting_approval", "stopping"}:
                 raise ValueError("Another run is still active")
             run_id = output.stem
-            session = RunSession(run_id, repo, request.task, output)
+            session = RunSession(run_id, repo, task, output, steps=steps)
             self.sessions[run_id] = session
             self.current_id = run_id
-        Thread(target=self._run, args=(session, request, before), daemon=True).start()
+        Thread(target=self._run, args=(session, request, before, resume, verify), daemon=True).start()
         return session
 
-    def _run(self, session: RunSession, request: StartRequest, before: GitSnapshot | None) -> None:
+    def _run(self, session: RunSession, request: StartRequest, before: GitSnapshot | None,
+             resume: Path | None, verify: str | None) -> None:
         try:
             agent = Agent(self.model_factory(request.model, request.api_base, request.api_key),
                           LocalEnvironment(session.repo), request.step_limit,
                           approve=session.approve, on_event=session.emit)
-            result = agent.run(request.task, request.verify or None, session.output)
+            result = agent.run(session.task, verify, session.output, resume)
             if session.cancelled:
                 raise RunCancelled()
             after = capture_git(session.repo)

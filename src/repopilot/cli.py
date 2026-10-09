@@ -1,9 +1,10 @@
 from getpass import getpass
 from pathlib import Path
+from uuid import uuid4
 
 import typer
 
-from repopilot.agent import Agent
+from repopilot.agent import Agent, RunResult
 from repopilot.environment import LocalEnvironment
 from repopilot.git import GitChanges, capture_git, commit_git, git_root
 from repopilot.model import LitellmModel
@@ -14,15 +15,30 @@ app = typer.Typer(add_completion=False)
 
 @app.command()
 def main(
-    task: str = typer.Option(..., "--task", "-t", help="Issue or change request"),
+    task: str | None = typer.Option(None, "--task", "-t", help="Issue or change request"),
     repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False, resolve_path=True),
     model: str = typer.Option("openai/kimi-k2.6", "--model"),
     api_base: str = typer.Option("https://api.moonshot.cn/v1", "--api-base"),
-    step_limit: int = typer.Option(8, "--step-limit", min=1),
+    step_limit: int = typer.Option(8, "--step-limit", min=1, help="Steps allowed in this invocation"),
     output: Path | None = typer.Option(None, "--output", help="Save run checkpoints outside the project directory"),
+    resume: Path | None = typer.Option(None, "--resume", exists=True, dir_okay=False,
+                                       help="Continue a failed or step-limited run record"),
     verify: str | None = typer.Option(None, "--verify", help="Check completion and return failures to the agent"),
     commit: str | None = typer.Option(None, "--commit", help="Commit successful changes with this message"),
 ) -> None:
+    if resume is not None:
+        try:
+            _, saved_task, saved_verify = RunResult.load_for_resume(resume, repo)
+        except (ValueError, KeyError, TypeError) as error:
+            raise typer.BadParameter(str(error), param_hint="--resume") from error
+        if task is not None and task != saved_task:
+            raise typer.BadParameter("Task differs from the saved run", param_hint="--task")
+        if verify is not None and verify != saved_verify:
+            raise typer.BadParameter("Verification command differs from the saved run", param_hint="--verify")
+        task, verify = saved_task, saved_verify
+        output = output or resume.with_name(f"{resume.stem}-resumed-{uuid4().hex[:8]}.json")
+    elif not task:
+        raise typer.BadParameter("Provide --task or --resume", param_hint="--task")
     if output is not None and output.resolve().is_relative_to(repo):
         raise typer.BadParameter("Save --output outside --repo to keep run records separate from project changes")
     git_before = capture_git(repo)
@@ -38,7 +54,7 @@ def main(
         raise typer.BadParameter("API key cannot be empty")
     typer.echo(f"Project directory: {repo}")
     environment = LocalEnvironment(repo)
-    result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task, verify, output)
+    result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task, verify, output, resume)
     typer.echo(f"Status: {result.status}; steps: {result.steps}")
     if result.summary:
         typer.echo(f"Summary:\n{result.summary}")

@@ -24,6 +24,7 @@
           <div class="card-title"><div><span class="kicker">01 / NEW RUN</span><h2>创建任务</h2></div><span class="small-badge">本机仓库</span></div>
           <form id="run-form">
             <label>项目目录<input id="repo" required placeholder="/Users/you/Projects/my-project" /></label>
+            <label>继续运行记录（可选）<input id="resume" placeholder="/Users/you/.repopilot/runs/failed-run.json" /><small>填写失败或步数耗尽的 JSON 路径；原任务和验证命令从记录读取。</small></label>
             <label>任务描述<textarea id="task" required rows="5" placeholder="说明要修复的问题、预期行为和限制条件"></textarea></label>
             <div class="two-cols"><label>模型<input id="model" required value="openai/kimi-k2.6" /></label><label>最大步数<input id="step-limit" type="number" min="1" max="100" value="12" /></label></div>
             <label>API 地址<input id="api-base" required value="https://api.moonshot.cn/v1" /></label>
@@ -38,7 +39,7 @@
           <div id="error" class="error hidden"></div>
           <section id="approval" class="approval hidden"><div class="approval-head"><span class="pulse"></span><strong>等待你批准命令</strong></div><pre id="pending-command"></pre><div class="approval-actions"><button id="approve-button" class="primary">批准执行</button><input id="reject-reason" placeholder="拒绝原因（可选）" /><button id="reject-button" class="secondary">拒绝</button></div></section>
           <section class="card timeline-card"><div class="card-title"><div><span class="kicker">02 / LIVE TRACE</span><h2>执行过程</h2></div><button id="cancel-button" class="text-button hidden">停止任务</button></div><div id="timeline" class="timeline"><div class="empty"><span>⌁</span><strong>等待任务开始</strong><p>Agent 的命令、输出和验证结果会显示在这里。</p></div></div></section>
-          <section id="result-card" class="card result-card hidden"><div class="card-title"><div><span class="kicker">03 / RESULT</span><h2>运行结果</h2></div></div><p id="summary"></p><div id="result-meta"></div><details open><summary>Git diff</summary><pre id="patch"></pre></details><small id="output-path"></small></section>
+          <section id="result-card" class="card result-card hidden"><div class="card-title"><div><span class="kicker">03 / RESULT</span><h2>运行结果</h2></div><button id="resume-current" class="text-button hidden">继续此任务</button></div><p id="summary"></p><div id="result-meta"></div><details open><summary>Git diff</summary><pre id="patch"></pre></details><small id="output-path"></small></section>
         </section>
       </div>
     </main>

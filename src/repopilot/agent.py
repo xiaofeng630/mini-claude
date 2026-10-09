@@ -41,6 +41,25 @@ class RunResult:
         temporary.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n")
         temporary.replace(path)
 
+    @classmethod
+    def load_for_resume(cls, path: Path, repo: Path) -> tuple["RunResult", str, str | None]:
+        saved = json.loads(path.read_text())
+        if saved["status"] not in {"error", "step_limit"}:
+            raise ValueError("Only failed or step-limited runs can be resumed")
+        messages = saved["messages"]
+        if len(messages) < 2:
+            raise ValueError("Run record does not belong to this project directory")
+        project_line, separator, request = messages[1].get("content", "").partition("\nTask: ")
+        if (not separator or not project_line.startswith("Project directory: ")
+                or Path(project_line.removeprefix("Project directory: ")).resolve() != repo.resolve()):
+            raise ValueError("Run record does not belong to this project directory")
+        if messages[-1]["role"] not in {"tool", "user"}:
+            raise ValueError("Run record ended before the last action was recorded")
+        task, separator, verify = request.partition(
+            "\nVerification command (run when you call finish): "
+        )
+        return cls("running", saved["steps"], messages), task, verify if separator else None
+
 
 @dataclass
 class Agent:
@@ -50,18 +69,28 @@ class Agent:
     approve: Callable[[str], str] | None = None
     on_event: Callable[[dict], None] | None = None
 
-    def run(self, task: str, verify: str | None = None, output: Path | None = None) -> RunResult:
+    def run(self, task: str, verify: str | None = None, output: Path | None = None,
+            resume: Path | None = None) -> RunResult:
         if self.step_limit < 1:
             raise ValueError("step_limit must be positive")
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Project directory: {self.environment.cwd}\nTask: {task}"
-                + (f"\nVerification command (run when you call finish): {verify}" if verify is not None else ""),
-            },
-        ]
-        result = RunResult("running", 0, messages)
+        if resume is not None:
+            result, saved_task, saved_verify = RunResult.load_for_resume(resume, self.environment.cwd)
+            if task and task != saved_task:
+                raise ValueError("Task differs from the saved run")
+            if verify is not None and verify != saved_verify:
+                raise ValueError("Verification command differs from the saved run")
+            verify = saved_verify
+            messages = result.messages
+        else:
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"Project directory: {self.environment.cwd}\nTask: {task}"
+                    + (f"\nVerification command (run when you call finish): {verify}" if verify is not None else ""),
+                },
+            ]
+            result = RunResult("running", 0, messages)
 
         def checkpoint() -> None:
             if output is not None:
@@ -69,7 +98,7 @@ class Agent:
 
         checkpoint()
         try:
-            for step in range(1, self.step_limit + 1):
+            for step in range(result.steps + 1, result.steps + self.step_limit + 1):
                 try:
                     reply = self.model.query(messages)
                 except ModelFormatError as error:

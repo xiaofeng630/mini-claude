@@ -3,6 +3,16 @@ let currentId = null
 let renderedEvents = 0
 let busy = false
 let activeRun = false
+let currentState = null
+
+function updateResumeMode() {
+  const resuming = Boolean(get('resume').value.trim())
+  get('task').disabled = resuming
+  get('task').required = !resuming
+  get('verify').disabled = resuming
+  get('commit').disabled = resuming
+  get('start-button').textContent = resuming ? '▶ 继续任务' : '▶ 开始任务'
+}
 
 async function request(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json' } })
@@ -37,13 +47,14 @@ function renderEvent(event) {
 }
 
 function render(state) {
+  currentState = state
   currentId = state.id
   const active = ['running', 'waiting_approval', 'stopping'].includes(state.status)
   activeRun = active
   const labels = { running: '运行中', waiting_approval: '等待批准', stopping: '正在停止', submitted: '已完成', step_limit: '达到步数上限', cancelled: '已停止', error: '运行错误' }
   get('status').textContent = labels[state.status] || state.status
   get('status').className = `status-${state.status}`
-  get('steps').textContent = String(state.result?.steps || state.events.filter((event) => event.type === 'command').length)
+  get('steps').textContent = String(state.result?.steps ?? state.steps ?? state.events.filter((event) => event.type === 'command').length)
   get('verification').textContent = state.result?.verification ? (state.result.verification.returncode === 0 ? '通过' : '失败') : '—'
   get('start-button').disabled = active || busy
   get('cancel-button').classList.toggle('hidden', !active || state.status === 'stopping')
@@ -55,6 +66,7 @@ function render(state) {
   renderedEvents = state.events.length
   if (state.result) {
     get('result-card').classList.remove('hidden')
+    get('resume-current').classList.toggle('hidden', !['error', 'step_limit'].includes(state.status))
     get('summary').textContent = state.result.summary || '没有生成总结。'
     const parts = [state.result.git_status === '' ? 'Git 工作区：干净' : state.result.git_status ? `Git 状态：${state.result.git_status.trim()}` : '']
     if (state.result.commit_hash) parts.push(`提交：${state.result.commit_hash.slice(0, 12)}`)
@@ -79,11 +91,14 @@ get('run-form').addEventListener('submit', async (event) => {
   get('error').classList.add('hidden')
   get('start-button').disabled = true
   try {
+    const resuming = Boolean(get('resume').value.trim())
     const state = await request('/api/runs', { method: 'POST', body: JSON.stringify({
-      repo: get('repo').value.trim(), task: get('task').value.trim(),
+      repo: get('repo').value.trim(), task: resuming ? '' : get('task').value.trim(),
+      resume: resuming ? get('resume').value.trim() : null,
       model: get('model').value.trim(), api_base: get('api-base').value.trim(),
       api_key: get('api-key').value, step_limit: Number(get('step-limit').value),
-      verify: get('verify').value.trim() || null, commit: get('commit').value.trim() || null,
+      verify: resuming ? null : get('verify').value.trim() || null,
+      commit: resuming ? null : get('commit').value.trim() || null,
     }) })
     get('api-key').value = ''
     get('result-card').classList.add('hidden')
@@ -91,7 +106,17 @@ get('run-form').addEventListener('submit', async (event) => {
     renderedEvents = 0
     render(state)
   } catch (error) { showError(error) }
-  finally { busy = false; get('start-button').disabled = false }
+  finally { busy = false; get('start-button').disabled = activeRun }
+})
+
+get('resume').addEventListener('input', updateResumeMode)
+get('resume-current').addEventListener('click', () => {
+  if (!currentState) return
+  get('repo').value = currentState.repo
+  get('resume').value = currentState.output
+  updateResumeMode()
+  get('api-key').focus()
+  get('run-form').scrollIntoView({ behavior: 'smooth' })
 })
 
 async function decide(approve) {
