@@ -12,6 +12,8 @@ from repopilot.model import FinishReply, ModelReply
 class ScriptedModel:
     def query(self, messages: list[dict]) -> ModelReply | FinishReply:
         if len(messages) == 2:
+            assert "Verification command (run when you call finish): " in messages[1]["content"]
+            assert "test_value.py" in messages[1]["content"]
             return FinishReply(
                 {"role": "assistant", "tool_calls": [{"id": "finish-1", "function": {"name": "finish"}}]},
                 "已经完成",

@@ -47,7 +47,11 @@ class Agent:
             raise ValueError("step_limit must be positive")
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Project directory: {self.environment.cwd}\nTask: {task}"},
+            {
+                "role": "user",
+                "content": f"Project directory: {self.environment.cwd}\nTask: {task}"
+                + (f"\nVerification command (run when you call finish): {verify}" if verify is not None else ""),
+            },
         ]
         verification = None
         for step in range(1, self.step_limit + 1):
