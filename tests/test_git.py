@@ -22,7 +22,7 @@ with TemporaryDirectory() as directory:
     assert "value = 1" in capture_git(repo).patch
     git("-c", "user.name=Tester", "-c", "user.email=test@example.com", "commit", "-qm", "baseline")
     before = capture_git(repo)
-    assert before is not None and before.status == "" and before.patch == ""
+    assert before is not None and before.status == "" and before.patch == "" and before.head is not None
 
     (repo / "tracked.py").write_text("value = 2\n")
     (repo / "staged.py").write_text("ready = True\n")
@@ -43,7 +43,7 @@ with TemporaryDirectory() as directory:
     result = RunResult("submitted", 1, [], git_changes=GitChanges(before, after))
     result.save(repo / "run.json")
     saved = json.loads((repo / "run.json").read_text())["git_changes"]
-    assert saved["before"] == {"status": "", "patch": ""}
+    assert saved["before"] == {"status": "", "patch": "", "head": before.head}
     assert saved["after"]["status"] == after.status
     assert saved["after"]["patch"] == after.patch
     print(after.status, end="")

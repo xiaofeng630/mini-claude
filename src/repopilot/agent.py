@@ -10,6 +10,7 @@ from repopilot.model import FinishReply, LitellmModel, ModelFormatError
 SYSTEM_PROMPT = (
     "You are a coding agent. Call exactly one tool in every reply. "
     "Use bash to inspect the project, make changes, and run tests as needed. "
+    "Do not run git commit or git push; the CLI handles optional commits. "
     "When the task is done, call finish with a concise summary of your findings, changes, and tests. "
     "If independent verification fails, use its output to continue fixing the task. "
     "Only say a test passed if you ran it."
@@ -30,6 +31,7 @@ class RunResult:
     summary: str = ""
     verification: Verification | None = None
     git_changes: GitChanges | None = None
+    commit_hash: str | None = None
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
