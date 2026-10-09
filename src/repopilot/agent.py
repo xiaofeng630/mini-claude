@@ -11,6 +11,7 @@ SYSTEM_PROMPT = (
     "You are a coding agent. Call exactly one tool in every reply. "
     "Use bash to inspect the project, make changes, and run tests as needed. "
     "When the task is done, call finish with a concise summary of your findings, changes, and tests. "
+    "If independent verification fails, use its output to continue fixing the task. "
     "Only say a test passed if you ran it."
 )
 
@@ -41,13 +42,14 @@ class Agent:
     environment: LocalEnvironment
     step_limit: int = 8
 
-    def run(self, task: str) -> RunResult:
+    def run(self, task: str, verify: str | None = None) -> RunResult:
         if self.step_limit < 1:
             raise ValueError("step_limit must be positive")
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"Project directory: {self.environment.cwd}\nTask: {task}"},
         ]
+        verification = None
         for step in range(1, self.step_limit + 1):
             try:
                 reply = self.model.query(messages)
@@ -63,7 +65,24 @@ class Agent:
                 continue
             messages.append(reply.message)
             if isinstance(reply, FinishReply):
-                return RunResult("submitted", step, messages, reply.summary)
+                if verify is None:
+                    return RunResult("submitted", step, messages, reply.summary)
+                print(f"Verification command: {verify}")
+                verification = Verification(verify, self.environment.execute(verify))
+                if verification.observation.returncode == 0:
+                    return RunResult("submitted", step, messages, reply.summary, verification)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": reply.message["tool_calls"][0]["id"],
+                        "content": json.dumps(asdict(verification.observation), ensure_ascii=False),
+                    }
+                )
+                messages.append(
+                    {"role": "user", "content": f"Independent verification failed: {verify}. Continue within the task constraints, then call finish again."}
+                )
+                print("Verification failed; asking the model to continue.")
+                continue
             print(f"\nStep {step}: {reply.command}")
             rejection = input("Press Enter to run, or type a reason to reject: ").strip()
             observation = (
@@ -71,6 +90,8 @@ class Agent:
                 if rejection
                 else self.environment.execute(reply.command)
             )
+            if not rejection:
+                verification = None
             messages.append(
                 {
                     "role": "tool",
@@ -82,4 +103,7 @@ class Agent:
             )
             if rejection:
                 messages.append({"role": "user", "content": f"Command not executed. User feedback: {rejection}"})
-        return RunResult("step_limit", self.step_limit, messages)
+        if verify is not None and verification is None:
+            print(f"Verification command: {verify}")
+            verification = Verification(verify, self.environment.execute(verify))
+        return RunResult("step_limit", self.step_limit, messages, verification=verification)

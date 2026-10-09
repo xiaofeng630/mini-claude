@@ -3,7 +3,7 @@ from pathlib import Path
 
 import typer
 
-from repopilot.agent import Agent, Verification
+from repopilot.agent import Agent
 from repopilot.environment import LocalEnvironment
 from repopilot.git import GitChanges, capture_git
 from repopilot.model import LitellmModel
@@ -20,7 +20,7 @@ def main(
     api_base: str = typer.Option("https://api.moonshot.cn/v1", "--api-base"),
     step_limit: int = typer.Option(8, "--step-limit", min=1),
     output: Path | None = typer.Option(None, "--output", help="Save the run as JSON"),
-    verify: str | None = typer.Option(None, "--verify", help="Run this command after the agent finishes"),
+    verify: str | None = typer.Option(None, "--verify", help="Check completion and return failures to the agent"),
 ) -> None:
     api_key = getpass("Model API key: ")
     if not api_key:
@@ -28,13 +28,11 @@ def main(
     typer.echo(f"Project directory: {repo}")
     git_before = capture_git(repo)
     environment = LocalEnvironment(repo)
-    result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task)
+    result = Agent(LitellmModel(model, api_base, api_key), environment, step_limit).run(task, verify)
     typer.echo(f"Status: {result.status}; steps: {result.steps}")
     if result.summary:
         typer.echo(f"Summary:\n{result.summary}")
-    if verify is not None:
-        typer.echo(f"Verification command: {verify}")
-        result.verification = Verification(verify, environment.execute(verify))
+    if result.verification is not None:
         returncode = result.verification.observation.returncode
         typer.echo(f"Verification: {'passed' if returncode == 0 else 'failed'} (returncode: {returncode})")
     git_after = capture_git(repo)
@@ -44,7 +42,9 @@ def main(
     if output is not None:
         result.save(output)
         typer.echo(f"Saved run: {output}")
-    if result.verification is not None and result.verification.observation.returncode != 0:
+    if result.status != "submitted" or (
+        result.verification is not None and result.verification.observation.returncode != 0
+    ):
         raise typer.Exit(code=1)
 
 
