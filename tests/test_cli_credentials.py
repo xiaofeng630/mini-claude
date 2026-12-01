@@ -8,15 +8,17 @@ from typer.testing import CliRunner
 
 from repopilot import cli
 from repopilot.environment import LocalEnvironment
-from repopilot.model import FinishReply
+from repopilot.model import FinishReply, ReasoningSettings
 from repopilot.storage import settings_path
 
 
 class FinishedModel:
     seen: list[tuple[str, str, str]] = []
+    reasoning: ReasoningSettings | None = None
 
-    def __init__(self, model: str, api_base: str, api_key: str):
+    def __init__(self, model: str, api_base: str, api_key: str, *, reasoning: ReasoningSettings | None = None):
         self.seen.append((model, api_base, api_key))
+        type(self).reasoning = reasoning
 
     def query(self, messages: list[dict]) -> FinishReply:
         return FinishReply({"role": "assistant", "content": None}, "Done")
@@ -59,6 +61,14 @@ with TemporaryDirectory() as directory:
             assert environment.execute(f"cat {config}", extra_path=config, access="read").returncode == 0
             assert environment.execute(f"printf hacked > {config}", extra_path=config, access="write").returncode == 126
         assert json.loads(config.read_text())["api_key"] == "project-key"
+
+        data = json.loads(config.read_text())
+        data["reasoning"] = {"reasoning_effort": "medium", "thinking_budget": 8192}
+        config.write_text(json.dumps(data))
+        with_reasoning = CliRunner().invoke(cli.app, [], input="Task with reasoning\n", env={"HOME": str(home)})
+        assert with_reasoning.exit_code == 0, with_reasoning.output
+        assert FinishedModel.reasoning == ReasoningSettings("medium", 8192)
+        assert "project-key" not in with_reasoning.output
 
         config.write_text(json.dumps({"model": "", "api_base": "https://example.com/v1",
                                       "api_key": "project-key", "max_context_tokens": 256000}))

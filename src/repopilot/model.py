@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 
@@ -10,6 +11,52 @@ from repopilot.context import summary_messages, summary_output_tokens
 from repopilot.tools import ToolRegistry, create_default_registry
 # 保留旧的导入名称供现有调用方使用，Schema 的唯一来源是 tools/schemas.py。
 from repopilot.tools.schemas import BASH_TOOL, BASH_WITH_ACCESS_TOOL, DOWNLOAD_TOOL, FINISH_TOOL
+
+
+logger = logging.getLogger(__name__)
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class ReasoningSettings:
+    reasoning_effort: str | None = None
+    thinking_budget: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.reasoning_effort is not None and self.reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"reasoning.reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}")
+        if self.thinking_budget is not None and (type(self.thinking_budget) is not int or self.thinking_budget <= 0):
+            raise ValueError("reasoning.thinking_budget must be a positive integer")
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ReasoningSettings":
+        if not isinstance(data, dict):
+            raise ValueError("reasoning must be a JSON object")
+        unknown = data.keys() - {"reasoning_effort", "thinking_budget"}
+        if unknown:
+            raise ValueError(f"Unknown reasoning setting(s): {', '.join(sorted(unknown))}")
+        for name, value in data.items():
+            if value is None:
+                raise ValueError(f"reasoning.{name} cannot be null; omit it to use the provider default")
+        return cls(**data)
+
+    @property
+    def reserved_tokens(self) -> int:
+        return self.thinking_budget or 0
+
+    def validate_model(self, model: str) -> None:
+        if self == ReasoningSettings():
+            return
+        if not model.startswith("openai/"):
+            raise ValueError("reasoning settings require an OpenAI-compatible model configured with the openai/ prefix")
+        model_id = model.removeprefix("openai/").rsplit("/", 1)[-1].lower()
+        if self.thinking_budget is not None and model_id.startswith(("glm-5.3", "deepseek-v4.1-flash")):
+            raise ValueError("reasoning.thinking_budget is ignored by this model on Alibaba Cloud Model Studio")
+
+
+def reasoning_for(model: object) -> ReasoningSettings:
+    settings = getattr(model, "reasoning", None)
+    return settings if isinstance(settings, ReasoningSettings) else ReasoningSettings()
 
 
 class ModelFormatError(ValueError):
@@ -260,6 +307,23 @@ class LitellmModel:
     # 可注入本次会话的工具注册表，确保声明和解析使用同一来源。
     registry: ToolRegistry = field(default_factory=create_default_registry)
     max_output_tokens: int | None = None
+    reasoning: ReasoningSettings = field(default_factory=ReasoningSettings)
+
+    def _completion(self, operation: str, **kwargs):
+        effort, budget = self.reasoning.reasoning_effort, self.reasoning.thinking_budget
+        if effort is not None or budget is not None:
+            self.reasoning.validate_model(self.model_name)
+            if litellm.drop_params is True:
+                raise ValueError("Set LiteLLM drop_params=False when configuring reasoning controls")
+            kwargs["drop_params"] = False
+            if effort is not None:
+                kwargs["reasoning_effort"] = effort
+            if budget is not None:
+                kwargs["extra_body"] = {"thinking_budget": budget}
+            logger.info("Model request %s reasoning_effort=%s thinking_budget=%s max_tokens=%s",
+                        operation, effort, budget, kwargs.get("max_tokens"))
+        return capture_completion(litellm.completion,
+                                  model=self.model_name, api_base=self.api_base, api_key=self.api_key, **kwargs)
 
     def query_json(self, messages: list[dict], schema: dict, *, max_output_tokens: int = 2048,
                    timeout_seconds: float = 60, response_mode: str = "json_schema") -> JsonReply:
@@ -271,8 +335,7 @@ class LitellmModel:
         response_format = {"type": response_mode}
         if response_mode == "json_schema":
             response_format["json_schema"] = {"name": "structured_reply", "strict": True, "schema": schema}
-        response = capture_completion(litellm.completion,
-            model=self.model_name, api_base=self.api_base, api_key=self.api_key,
+        response = self._completion("query_json",
             messages=messages, response_format=response_format, max_tokens=max_output_tokens,
             timeout=timeout_seconds, num_retries=0,
         )
@@ -302,10 +365,7 @@ class LitellmModel:
             if max_output_tokens <= 0:
                 raise ValueError("Summary output budget must be positive")
             output_budget = min(output_budget, max_output_tokens)
-        response = litellm.completion(
-            model=self.model_name,
-            api_base=self.api_base,
-            api_key=self.api_key,
+        response = self._completion("summarize",
             messages=summary_messages(conversation),
             max_tokens=output_budget,
         )
@@ -336,11 +396,7 @@ class LitellmModel:
         # 最多尝试调用模型 3 次
         for attempt in range(3):
             try:
-                response = litellm.completion(
-                    model=self.model_name,
-                    api_base=self.api_base,
-                    api_key=self.api_key,
-
+                response = self._completion("query",
                     messages=messages,
                     tools=self.registry.schemas(),
                     **({"max_tokens": self.max_output_tokens} if self.max_output_tokens is not None else {}),

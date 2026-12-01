@@ -13,7 +13,7 @@ from repopilot import cli
 from repopilot.agent import Agent
 from repopilot.context import ContextSettings
 from repopilot.environment import LocalEnvironment, Observation, default_writable_roots
-from repopilot.model import TextReply, parse_reply
+from repopilot.model import ReasoningSettings, TextReply, parse_reply
 from repopilot.tools import create_default_registry
 from repopilot.tools.builtins import execute_access
 from repopilot.tools.types import ToolContext
@@ -175,7 +175,7 @@ class Model:
 def test_cli_model_misclassification_never_reaches_confirmation(project, monkeypatch):
     monkeypatch.setattr(Path, "cwd", lambda: project)
     monkeypatch.setattr(cli, "load_settings", lambda **kwargs: (
-        "openai/test", "https://example.test", "fake", 64000, ContextSettings()))
+        "openai/test", "https://example.test", "fake", 64000, ContextSettings(), ReasoningSettings()))
     monkeypatch.setattr(cli, "LitellmModel", lambda *args: Model(project))
     monkeypatch.setattr(cli, "new_session_path", lambda *args: project / "session.jsonl")
     monkeypatch.setattr(cli, "migrate_legacy_runs", lambda: 0)

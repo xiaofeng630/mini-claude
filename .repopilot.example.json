@@ -6,6 +6,7 @@
   "context": {
     "reserved_output_tokens": 8192
   },
+  "reasoning": {},
   "memory": {
     "extractor_mode": "agent"
   }

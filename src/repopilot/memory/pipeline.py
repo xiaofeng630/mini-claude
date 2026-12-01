@@ -15,6 +15,7 @@ from repopilot.memory.pipeline_config import MemoryConfigurationError, MemoryPip
 from repopilot.memory.extraction_agent.journal import Journal
 from repopilot.memory.extraction_agent.pipeline_adapter import AgentExtractionError, AgentPipelineExtractor
 from repopilot.memory.rollout import build_rollouts
+from repopilot.model import reasoning_for
 from repopilot.session_log import SUCCESSFUL_COMPLETION_REASONS, read_events, replay
 
 
@@ -86,6 +87,7 @@ class MemoryPipeline:
                         "Use investigation_config or memory.agent for Agent extraction budgets.",
             })
         self.extractor_mode = configured.extractor_mode
+        self.reasoning = reasoning_for(model)
         self.store = LongTermMemoryStore(repo, home=home)
         self.raw_store = self.store.raw_store
         self.index = MemoryIndex(self.store)
@@ -285,3 +287,8 @@ class MemoryPipeline:
             return report
         except (Exception, KeyboardInterrupt) as error:
             return pipeline_failure(report, error)
+        finally:
+            if self.reasoning.reasoning_effort is not None or self.reasoning.thinking_budget is not None:
+                controls = asdict(self.reasoning)
+                for call in report.calls:
+                    call.update(controls)

@@ -109,11 +109,11 @@ def main() -> int:
     try:
         if args.output is not None and (args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir()):
             parser.error("--output must name a new file in an existing directory")
-        model_name, api_base, api_key, window = load_settings()
+        model_name, api_base, api_key, window, reasoning = load_settings(include_reasoning=True)
         config = ConsolidationConfig(
             max_input_tokens=args.max_input_tokens, max_context_tokens=window,
             max_output_tokens=args.max_output_tokens, timeout_seconds=args.timeout, response_mode=args.response_mode)
-        consolidator = MemoryConsolidator(LitellmModel(model_name, api_base, api_key), config)
+        consolidator = MemoryConsolidator(LitellmModel(model_name, api_base, api_key, reasoning=reasoning), config)
         scenarios = build_scenarios()
         selected = SCENARIO_NAMES if args.scenario == "ALL" else (args.scenario,)
         report = {"model": model_name, "response_mode": args.response_mode, "dry_run": args.dry_run,

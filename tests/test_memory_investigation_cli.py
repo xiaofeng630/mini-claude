@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from repopilot.memory.extraction_agent.investigation_cli import _diagnostics_to_stderr, main
+from repopilot.model import ReasoningSettings
 from test_memory_investigator import journal, report
 
 
@@ -19,9 +20,10 @@ def test_noisy_live_request_keeps_stdout_json_and_diagnostics(journal, monkeypat
     import litellm
     import repopilot.cli
 
-    def settings():
+    def settings(*, include_reasoning):
+        assert include_reasoning
         print("MODEL_SETTINGS_NOTICE")
-        return "kimi-test", "https://example.invalid/v1", "dummy-key-never-print", 30000
+        return "kimi-test", "https://example.invalid/v1", "dummy-key-never-print", 30000, ReasoningSettings()
 
     # This handler captured stdout BEFORE main() redirects dependency prints.
     logger = logging.getLogger("memory_cli_test.noisy_provider")
@@ -87,8 +89,8 @@ def test_output_guard_restores_streams_and_does_not_swallow_exceptions(capsys):
 def test_recovery_and_protocol_failure_diagnostics_remain_one_json_object(journal, monkeypatch, capsys, failure):
     import litellm
     import repopilot.cli
-    monkeypatch.setattr(repopilot.cli, "load_settings", lambda: (
-        "kimi-test", "https://example.invalid/v1", "dummy-private-key", 30000))
+    monkeypatch.setattr(repopilot.cli, "load_settings", lambda **_: (
+        "kimi-test", "https://example.invalid/v1", "dummy-private-key", 30000, ReasoningSettings()))
     monkeypatch.setattr("repopilot.memory.extraction_agent.investigator.sleep", lambda _: None)
     calls = []
 
@@ -121,7 +123,8 @@ def test_recovery_and_protocol_failure_diagnostics_remain_one_json_object(journa
 def test_setup_failure_still_emits_one_safe_json_object(journal, monkeypatch, capsys):
     import repopilot.cli
 
-    def broken_settings():
+    def broken_settings(*, include_reasoning):
+        assert include_reasoning
         print("SETUP_NOTICE")
         raise ValueError("PRIVATE_PROVIDER_OR_SETTINGS_BODY")
 

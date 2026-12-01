@@ -12,7 +12,7 @@ from repopilot.agent import Agent
 from repopilot.memory.index import MemoryIndex
 from repopilot.memory.long_term_store import LongTermMemoryStore
 from repopilot.memory.pipeline import MemoryPipeline
-from repopilot.model import IncompleteModelResponse, LitellmModel
+from repopilot.model import IncompleteModelResponse, LitellmModel, ReasoningSettings
 from repopilot.session_log import read_events, read_session
 
 
@@ -90,6 +90,7 @@ def test_exhausted_retries_can_resume_without_replaying_completed_tool(project, 
     finish = tool_message("finish", "done", summary="Finished")
     agent, memory, requests, execute = setup_agent(project, monkeypatch,
         completion(bash, "tool_calls"), truncated, truncated, truncated, completion(finish, "tool_calls"))
+    agent.model.reasoning = ReasoningSettings("medium", 8192)
     log = project / "session.jsonl"
 
     with pytest.raises(IncompleteModelResponse, match="3 consecutive times.*length"):
@@ -98,6 +99,8 @@ def test_exhausted_retries_can_resume_without_replaying_completed_tool(project, 
     saved = read_session(log)
     assert (saved["status"], saved["steps"], saved["completion_reason"]) == ("error", 4, "incomplete_model_response")
     assert len(requests) == 4
+    assert all(request["reasoning_effort"] == "medium" and request["extra_body"] == {"thinking_budget": 8192}
+               for request in requests)
     assert saved["messages"][-1]["tool_call_id"] == "completed"
     assert all(request["messages"] == saved["messages"] for request in requests[1:])
     assert memory.json_calls == [] and reports(log) == []
@@ -114,4 +117,9 @@ def test_exhausted_retries_can_resume_without_replaying_completed_tool(project, 
     assert resumed.model_calls[1].finish_reason == "length"
     assert resumed.model_calls[1].max_output_tokens == 8192
     assert resumed.model_calls[1].reasoning_tokens == 8191
+    assert (resumed.model_calls[1].reasoning_effort, resumed.model_calls[1].thinking_budget) == ("medium", 8192)
     assert [stage for stage, *_ in memory.json_calls] == ["investigate", "consolidate"]
+    record, = reports(log)
+    assert [call["stage"] for call in record["calls"]] == ["investigate", "consolidate"]
+    assert all((call["reasoning_effort"], call["thinking_budget"]) == ("medium", 8192)
+               for call in record["calls"])

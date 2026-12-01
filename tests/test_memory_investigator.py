@@ -657,7 +657,8 @@ def test_live_cli_prints_safe_request_diagnostics_and_keeps_request_options(jour
     from repopilot.memory.extraction_agent.investigation_cli import main
 
     key = "dummy-cli-key-never-print"
-    monkeypatch.setattr(repopilot.cli, "load_settings", lambda: ("kimi-test", "https://example.invalid/v1", key, 30000))
+    monkeypatch.setattr(repopilot.cli, "load_settings", lambda **_: (
+        "kimi-test", "https://example.invalid/v1", key, 30000, repopilot.cli.ReasoningSettings()))
     calls = []
 
     def completion(**kwargs):

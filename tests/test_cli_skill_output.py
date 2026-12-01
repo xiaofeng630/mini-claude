@@ -16,7 +16,7 @@ import repopilot.cli as cli
 from repopilot.agent import Agent
 from repopilot.context import ContextSettings
 from repopilot.environment import Observation
-from repopilot.model import TextReply, parse_reply
+from repopilot.model import ReasoningSettings, TextReply, parse_reply
 from repopilot.session_log import read_events, read_session
 from repopilot.skills import SkillError
 from repopilot.tools import create_default_registry
@@ -155,7 +155,7 @@ class SkillOutputTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(), "CLI requires macOS")
     def test_cli_displays_skill_result_without_body(self):
         self.write_skill(self.project)
-        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings())),
+        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
               patch.object(cli, "LitellmModel", return_value=Model(tool())),
               patch.object(cli, "LocalEnvironment", return_value=SimpleNamespace(cwd=self.project)),
               patch.object(cli, "new_session_path", return_value=self.log),

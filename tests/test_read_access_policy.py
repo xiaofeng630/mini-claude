@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 from repopilot import cli
 from repopilot.context import ContextSettings
 from repopilot.environment import LocalEnvironment
-from repopilot.model import TextReply, parse_reply
+from repopilot.model import ReasoningSettings, TextReply, parse_reply
 from repopilot.session_log import read_session
 from repopilot.tools import create_default_registry
 from repopilot.tools.builtins import execute_access
@@ -147,7 +147,7 @@ class ReadAccessPolicyTests(unittest.TestCase):
                 ])
                 log = self.project / f"session-{legacy}.jsonl"
                 with (patch.object(cli, "load_settings", return_value=(
-                          "openai/test", "https://example.test", "fake", 12000, ContextSettings())),
+                          "openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
                       patch.object(cli, "LitellmModel", return_value=model),
                       patch.object(cli, "new_session_path", return_value=log),
                       patch.object(cli, "migrate_legacy_runs", return_value=0),

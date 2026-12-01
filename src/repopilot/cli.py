@@ -11,7 +11,7 @@ from repopilot.agent import Agent, RunResult
 from repopilot.context import ContextSettings
 from repopilot.environment import LocalEnvironment
 from repopilot.mcp import MCPManager
-from repopilot.model import LitellmModel
+from repopilot.model import LitellmModel, ReasoningSettings
 from repopilot.storage import migrate_legacy_runs, new_session_path, settings_path
 from repopilot.tools import create_default_executor
 
@@ -19,12 +19,14 @@ from repopilot.tools import create_default_executor
 app = typer.Typer(add_completion=False)
 
 
-def load_settings(home: Path | None = None, *, include_context: bool = False) -> tuple:
+def load_settings(home: Path | None = None, *, include_context: bool = False,
+                  include_reasoning: bool = False) -> tuple:
     """只读加载共享模型配置，校验 API 地址、上下文窗口和压缩设置。
 
     Args:
         home: 可选用户目录，省略时使用当前用户目录。
         include_context: 为 True 时在返回值末尾附加 ContextSettings。
+        include_reasoning: 为 True 时附加 ReasoningSettings，位于可选的 ContextSettings 之后。
 
     Returns:
         (model, api_base, api_key, max_context_tokens)，按需附加上下文配置。
@@ -57,12 +59,16 @@ def load_settings(home: Path | None = None, *, include_context: bool = False) ->
         raise typer.BadParameter("max_context_tokens must be a positive integer in settings.json")
     try:
         context = ContextSettings.from_dict(data.get("context", {}))
-        context.input_limit(max_context_tokens)
+        reasoning = ReasoningSettings.from_dict(data.get("reasoning", {}))
+        reasoning.validate_model(model)
+        context.input_limit(max_context_tokens, thinking_budget=reasoning.reserved_tokens)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
     values = (model, api_base, api_key, max_context_tokens)
     if include_context:
         values += (context,)
+    if include_reasoning:
+        values += (reasoning,)
     return values
 
 
@@ -109,7 +115,8 @@ def _print_token_usage(result: RunResult) -> None:
 def main() -> None:
     # Typer 会把函数 Docstring 展示在 --help 中，此处用注释保持现有帮助文本。
     repo = Path.cwd().resolve()
-    model, api_base, api_key, max_context_tokens, context = load_settings(include_context=True)
+    model, api_base, api_key, max_context_tokens, context, reasoning = load_settings(
+        include_context=True, include_reasoning=True)
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
         raise typer.BadParameter(
             "Unrestricted-network filesystem sandbox currently requires macOS sandbox-exec"
@@ -133,7 +140,8 @@ def main() -> None:
             raise KeyboardInterrupt from error
 
     with MCPManager(repo, secrets=(api_key,)) as mcp:
-        llm = LitellmModel(model, api_base, api_key)
+        reasoning_options = {"reasoning": reasoning} if reasoning != ReasoningSettings() else {}
+        llm = LitellmModel(model, api_base, api_key, **reasoning_options)
         executor = create_default_executor()
         if mcp.connections:
             mcp.register_tools(llm.registry, executor)

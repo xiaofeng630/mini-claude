@@ -18,7 +18,7 @@ from repopilot.cli import load_settings
 from repopilot.context import (ContextBudgetError, ContextSettings, estimate_tokens, limit_tool_message,
                               microcompact, split_for_summary, summary_source, SUMMARY_INSTRUCTION)
 from repopilot.environment import LocalEnvironment, Observation
-from repopilot.model import LitellmModel, SummaryReply, TextReply, TokenUsage, parse_reply
+from repopilot.model import LitellmModel, ReasoningSettings, SummaryReply, TextReply, TokenUsage, parse_reply
 from repopilot.session_log import read_events, read_session
 from repopilot.storage import save_tool_output
 
@@ -150,6 +150,8 @@ class ProgressiveContextTests(unittest.TestCase):
                               "completion_tokens_details": {"reasoning_tokens": 8}}
 
             def completion(**kwargs):
+                self.assertEqual(kwargs["reasoning_effort"], "medium")
+                self.assertEqual(kwargs["extra_body"], {"thinking_budget": 600})
                 if "tools" not in kwargs:
                     message = SimpleNamespace(content=SUMMARY,
                         model_dump=lambda **options: response_message.copy())
@@ -163,13 +165,20 @@ class ProgressiveContextTests(unittest.TestCase):
                                        usage={"prompt_tokens": 30, "completion_tokens": 10,
                                               "total_tokens": 40})
 
-            model = LitellmModel("openai/test", "https://example.com/v1", "secret")
+            model = LitellmModel("openai/test", "https://example.com/v1", "secret",
+                                 reasoning=ReasoningSettings("medium", 600))
             agent = agent_with_history(root, model, history)
             path = root / "session.jsonl"
             with patch.object(litellm, "completion", side_effect=completion):
                 result = agent.run("Continue", output=path)
-            record = next(event["record"] for event in read_events(path)
-                          if event["type"] == "compaction")
+            events = read_events(path)
+            kinds = [event["type"] for event in events]
+            self.assertLess(kinds.index("microcompaction"), kinds.index("compaction"))
+            record = next(event["record"] for event in events if event["type"] == "compaction")
+            self.assertEqual((record["reasoning_effort"], record["thinking_budget"]), ("medium", 600))
+            call = next(event["record"] for event in events if event["type"] == "model_call")
+            self.assertEqual((call["reasoning_effort"], call["thinking_budget"]), ("medium", 600))
+            self.assertEqual(call["max_output_tokens"], 600)
             self.assertEqual(record["response_message"], response_message)
             self.assertEqual(record["finish_reason"], "stop")
             self.assertEqual(record["response_usage"], response_usage)

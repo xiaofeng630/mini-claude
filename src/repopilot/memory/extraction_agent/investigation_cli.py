@@ -79,9 +79,9 @@ def _investigate(args, parser):
     if not args.dry_run and not args.demo:
         from repopilot.cli import load_settings
         from repopilot.model import LitellmModel
-        name, base, key, window = load_settings()
+        name, base, key, window, reasoning = load_settings(include_reasoning=True)
         config = config.for_context_window(window)
-        model = LitellmModel(name, base, key)
+        model = LitellmModel(name, base, key, reasoning=reasoning)
     agent = MemoryInvestigationAgent(model, config)
     if args.dry_run:
         return {"status": "dry_run", "initial_view": agent.preview(args.session_jsonl, task,

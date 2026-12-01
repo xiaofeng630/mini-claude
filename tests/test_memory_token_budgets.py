@@ -15,6 +15,7 @@ from repopilot.memory.extractor import ExtractionConfig
 from repopilot.memory.loading import DEFAULT_INDEX_TOKENS
 from repopilot.memory.pipeline import MemoryPipeline
 from repopilot.memory.pipeline_config import load_memory_config, load_memory_context_window
+from repopilot.model import ReasoningSettings
 from repopilot.storage import settings_path
 from test_memory_consolidator import Model as ConsolidationModel, record
 from test_memory_investigator import Model, journal, report, run, tool
@@ -69,10 +70,14 @@ def test_pipeline_without_explicit_window_uses_settings_and_larger_agent_configu
     assert load_memory_context_window() == 16000
 
 
+@pytest.mark.parametrize("thinking_budget", [0, 8192])
 @pytest.mark.parametrize("input_tokens,expected_output", [(58880, 4096), (58881, 4095), (62848, 128), (62849, None)])
-def test_agent_exact_64000_window_boundary_reserves_output_and_safety(journal, monkeypatch, input_tokens, expected_output):
+def test_agent_exact_64000_window_boundary_reserves_output_and_safety(
+        journal, monkeypatch, input_tokens, expected_output, thinking_budget):
+    input_tokens -= thinking_budget
     monkeypatch.setattr(_Investigation, "_input_tokens", lambda self, messages: input_tokens)
     model = Model(report())
+    model.reasoning = ReasoningSettings(thinking_budget=thinking_budget or None)
     result = run(journal, model, InvestigationConfig())
     if expected_output is None:
         assert result["status"] == "incomplete" and result["stop_reason"] == "context_budget_exhausted"
@@ -80,8 +85,8 @@ def test_agent_exact_64000_window_boundary_reserves_output_and_safety(journal, m
     else:
         assert result["status"] == "complete"
         assert model.calls[0][2]["max_output_tokens"] == expected_output
-        assert input_tokens + expected_output + CONTEXT_SAFETY_TOKENS == 64000
-        assert result["usage"]["budget_charged_tokens"] == input_tokens + expected_output
+        assert input_tokens + expected_output + thinking_budget + CONTEXT_SAFETY_TOKENS == 64000
+        assert result["usage"]["budget_charged_tokens"] == input_tokens + expected_output + thinking_budget
 
 
 def test_cumulative_investigation_can_exceed_one_window_without_context_failure(journal):
@@ -105,10 +110,12 @@ def test_cumulative_token_balance_shrinks_output_and_never_claims_completion_at_
 
 
 @pytest.mark.parametrize("extra", [0, 1])
-def test_consolidator_exact_request_window_boundary_includes_output_and_margin(monkeypatch, extra):
+@pytest.mark.parametrize("thinking_budget", [0, 8192])
+def test_consolidator_exact_request_window_boundary_includes_output_and_margin(monkeypatch, extra, thinking_budget):
     model = ConsolidationModel()
+    model.reasoning = ReasoningSettings(thinking_budget=thinking_budget or None)
     consolidator = MemoryConsolidator(model, ConsolidationConfig(max_input_tokens=100000))
-    limit = 64000 - 6144 - CONTEXT_SAFETY_TOKENS
+    limit = 64000 - 6144 - CONTEXT_SAFETY_TOKENS - thinking_budget
     monkeypatch.setattr("repopilot.memory.consolidator.estimate_tokens",
                         lambda messages: 0 if messages == [CONSOLIDATION_API_SCHEMA] else limit + extra)
     if extra:

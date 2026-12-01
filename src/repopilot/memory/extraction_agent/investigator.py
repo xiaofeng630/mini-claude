@@ -9,6 +9,7 @@ from time import perf_counter, sleep
 from urllib.parse import quote, quote_plus
 
 from repopilot.context import estimate_tokens
+from repopilot.model import reasoning_for
 from repopilot.model_debug import FailedModelRequests
 from repopilot.memory.budget import DEFAULT_CONTEXT_TOKENS, CONTEXT_SAFETY_TOKENS, output_limit
 
@@ -181,6 +182,7 @@ class _Investigation:
         self.tools = TrajectoryTools.from_journal(journal, boundary)
         self.sources = UserSources(journal, self.tools, boundary, trusted)
         self.model, self.config = model, config
+        self.reasoning_reserve = reasoning_for(model).reserved_tokens
         self.scope = {key: value for key, value in self.tools.overview().items()
                       if key in ("session_id", "task_id", "snapshot_id")}
         self.debug = FailedModelRequests("memory_extraction_agent", model, scope=self.scope, home=debug_home)
@@ -246,8 +248,9 @@ class _Investigation:
         self.messages[1]["content"] = _json({**self.initial, "remaining_budget": remaining})
         input_tokens = self._input_tokens(self.messages)
         # Warn before there is too little room for another decision plus report.
-        if (remaining["total_tokens_remaining"] <= 2 * (input_tokens + self.config.max_output_tokens)
-                or self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens <= self.config.max_output_tokens):
+        output_reserve = self.config.max_output_tokens + self.reasoning_reserve
+        if (remaining["total_tokens_remaining"] <= 2 * (input_tokens + output_reserve)
+                or self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens <= output_reserve):
             remaining["finish_soon"] = True
             self.messages[1]["content"] = _json({**self.initial, "remaining_budget": remaining})
         return self._input_tokens(self.messages)
@@ -424,11 +427,13 @@ class _Investigation:
             if self.tool_calls >= self.config.max_tool_calls:
                 return self._result("incomplete", "tool_call_budget_exhausted")
             input_tokens = self._refresh_budget()
-            if input_tokens + min(128, self.config.max_output_tokens) + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
+            context_room = self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens - self.reasoning_reserve
+            min_output = min(128, self.config.max_output_tokens)
+            if context_room < min_output:
                 return self._result("incomplete", "context_budget_exhausted")
-            output_tokens = min(self.config.max_output_tokens, self.config.max_total_tokens - self.charged - input_tokens,
-                                self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens)
-            if output_tokens < min(128, self.config.max_output_tokens):
+            total_room = self.config.max_total_tokens - self.charged - input_tokens - self.reasoning_reserve
+            output_tokens = min(self.config.max_output_tokens, total_room, context_room)
+            if output_tokens < min_output:
                 return self._result("incomplete", "total_token_budget_exhausted")
             self.rounds += 1
             # All requests while repairing evidence (including request/format
@@ -437,7 +442,7 @@ class _Investigation:
             self.request_retries += int(self.retry_pending)
             self.decision_repairs += int(self.repair_pending)
             self.retry_pending = self.repair_pending = False
-            reservation = input_tokens + output_tokens
+            reservation = input_tokens + output_tokens + self.reasoning_reserve
             request_started = perf_counter()
             try:
                 with self.debug.request(round=self.rounds, attempt=self.rounds) as captured:
@@ -546,7 +551,8 @@ class _Investigation:
                 self.questions.append("A tool request failed or was excluded; review the tool trace for remaining evidence gaps.")
             updated = [*self.messages, {"role": "assistant", "content": content},
                        {"role": "user", "content": _json({"tool_observation": action, "result": observation})}]
-            if self._input_tokens(updated) + min(128, self.config.max_output_tokens) + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
+            if (self._input_tokens(updated) + min_output + CONTEXT_SAFETY_TOKENS
+                    + self.reasoning_reserve > self.config.max_context_tokens):
                 return self._result("incomplete", "context_budget_exhausted")
             self.messages = updated
             self._observe(observation)

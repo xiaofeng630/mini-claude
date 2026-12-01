@@ -12,23 +12,25 @@ from repopilot.model import LitellmModel
 
 
 def experiment_request(source):
-    """Read only the experiment's two literals; never import or run its model calls."""
+    """Read the experiment's prompt and guided request without running any model calls."""
     path = Path(__file__).resolve().parents[1] / "compare_summary_new_prompt.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     instruction = next(node.value.value for node in tree.body
                        if isinstance(node, ast.Assign) and
                        any(isinstance(target, ast.Name) and target.id == "SUMMARY_INSTRUCTION"
                            for target in node.targets))
-    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
-    expression = next(node.value for node in main.body if isinstance(node, ast.Assign) and
-                      any(isinstance(target, ast.Name) and target.id == "messages"
-                          for target in node.targets))
+    runner = ast.parse(path.with_name("compare_summary_simple.py").read_text(encoding="utf-8"))
+    run = next(node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == "run_experiment")
+    guide = next(node for node in run.body if isinstance(node, ast.If)
+                 and isinstance(node.test, ast.Name) and node.test.id == "guide_history")
+    expression = next(node.value for node in run.body if isinstance(node, ast.Assign) and
+                      any(isinstance(target, ast.Name) and target.id == "messages" for target in node.targets))
 
     def literal(node):
         if isinstance(node, ast.Constant):
             return node.value
-        if isinstance(node, ast.Name) and node.id in {"SUMMARY_INSTRUCTION", "source"}:
-            return {"SUMMARY_INSTRUCTION": instruction, "source": source}[node.id]
+        if isinstance(node, ast.Name) and node.id in {"summary_instruction", "source"}:
+            return {"summary_instruction": instruction, "source": source}[node.id]
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             return literal(node.left) + literal(node.right)
         if isinstance(node, ast.List):
@@ -37,6 +39,7 @@ def experiment_request(source):
             return {literal(key): literal(value) for key, value in zip(node.keys, node.values)}
         raise ValueError(f"Unexpected expression in experiment request: {type(node).__name__}")
 
+    source = literal(guide.body[0].value)
     expected = literal(expression)
     return instruction, expected
 

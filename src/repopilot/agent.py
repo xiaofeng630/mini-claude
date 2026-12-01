@@ -23,7 +23,7 @@ from repopilot.context import (
 from repopilot.environment import LocalEnvironment
 from repopilot.memory.loading import DEFAULT_INDEX_TOKENS, is_memory_context, load_memory_index
 from repopilot.model import (
-    IncompleteModelResponse, LitellmModel, ModelFormatError, TextReply, TokenUsage, validate_finish_reason,
+    IncompleteModelResponse, LitellmModel, ModelFormatError, TextReply, TokenUsage, reasoning_for, validate_finish_reason,
 )
 from repopilot.model_types import ToolCall
 from repopilot.project_instructions import load_project_instructions, replace_project_instructions
@@ -95,6 +95,8 @@ class ModelCall:
     finish_reason: str | None = None
     max_output_tokens: int | None = None
     reasoning_tokens: int | None = None
+    reasoning_effort: str | None = None
+    thinking_budget: int | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,8 @@ class CompactionRecord:
     response_message: dict | None = None
     finish_reason: str | None = None
     response_usage: dict | None = None
+    reasoning_effort: str | None = None
+    thinking_budget: int | None = None
 
 
 # 维护一次 Agent 运行的状态、执行记录和持久化信息。
@@ -346,7 +350,8 @@ class RunResult:
             ModelCall(call["step"], call["duration_seconds"],
                       TokenUsage(**call["usage"]) if call.get("usage") is not None else None,
                       call.get("estimated_prompt_tokens"), call.get("finish_reason"),
-                      call.get("max_output_tokens"), call.get("reasoning_tokens"))
+                      call.get("max_output_tokens"), call.get("reasoning_tokens"),
+                      call.get("reasoning_effort"), call.get("thinking_budget"))
             for call in saved.get("model_calls") or []
         ]
         decisions = [AccessDecision(**item) for item in saved.get("access_decisions") or []]
@@ -364,6 +369,8 @@ class RunResult:
                 response_message=item.get("response_message"),
                 finish_reason=item.get("finish_reason"),
                 response_usage=item.get("response_usage"),
+                reasoning_effort=item.get("reasoning_effort"),
+                thinking_budget=item.get("thinking_budget"),
             )
             for item in saved.get("compactions") or []
         ]
@@ -420,9 +427,12 @@ class Agent:
         self.skill_manager = SkillManager(self.environment.cwd)
         self.skill_manager.discover_skills()
         if self.max_context_tokens is not None:
-            self.context_settings.input_limit(self.max_context_tokens)
+            self._input_capacity(self.max_context_tokens)
             if isinstance(self.model, LitellmModel):
                 self.model.max_output_tokens = self.context_settings.output_reserve(self.max_context_tokens)
+
+    def _input_capacity(self, window: int) -> int:
+        return self.context_settings.input_limit(window, thinking_budget=reasoning_for(self.model).reserved_tokens)
 
     def _validate_tool_configuration(self) -> None:
         """核对模型可见工具均有执行器，避免先请求再发现无法执行。"""
@@ -543,7 +553,8 @@ class Agent:
         if output is not None:
             result.save(output)
         before = self._request_size(result)
-        capacity = self.context_settings.input_limit(self.max_context_tokens)
+        capacity = self._input_capacity(self.max_context_tokens)
+        reasoning = reasoning_for(self.model)
         # 目标低于触发线，且至少缩小 10%，避免刚摘要完就再次触发同样的压缩。
         target = min(int(capacity * self.context_settings.summary_threshold * 0.9), int(before * 0.9))
         retained = self._request_size(result, [messages[0], self._summary_message(""), *recent])
@@ -560,7 +571,9 @@ class Agent:
             if summary_budget < 64:
                 raise ContextBudgetError("Recent interactions leave no useful summary budget (including active skill instructions); reduce keep_recent_turns, output limits, or skill size")
             source = summary_source([messages[0], *older], self.max_context_tokens,
-                                    safety_margin=self.context_settings.margin(self.max_context_tokens))
+                                    safety_margin=self.context_settings.margin(self.max_context_tokens),
+                                    thinking_budget=reasoning.reserved_tokens,
+                                    max_output_tokens=summary_budget)
             model_called = True
             if isinstance(self.model, LitellmModel):
                 reply = self.model.summarize(source, self.max_context_tokens, max_output_tokens=summary_budget)
@@ -584,6 +597,7 @@ class Agent:
                 "duration_seconds": round(perf_counter() - started, 3),
                 "usage": asdict(usage) if isinstance(usage, TokenUsage) else None,
                 "cost_usd": getattr(reply if reply is not None else error, "cost_usd", None),
+                **(asdict(reasoning) if model_called else {}),
             })
             if isinstance(error, litellm.ContextWindowExceededError):
                 raise ContextBudgetError("Summary request exceeds the provider context limit; original history retained") from error
@@ -594,7 +608,8 @@ class Agent:
                                   getattr(reply, "cost_usd", None), target,
                                   getattr(reply, "response_message", None),
                                   getattr(reply, "finish_reason", None),
-                                  getattr(reply, "response_usage", None))
+                                  getattr(reply, "response_usage", None),
+                                  reasoning.reasoning_effort, reasoning.thinking_budget)
         result.compactions.append(record)
         messages[:] = replacement
         if output is not None:
@@ -608,7 +623,7 @@ class Agent:
         if self.max_context_tokens is None:
             return attempts
         settings = self.context_settings
-        capacity = settings.input_limit(self.max_context_tokens)
+        capacity = self._input_capacity(self.max_context_tokens)
         before = self._request_size(result)
         changes = []
         if force or before >= capacity * settings.micro_threshold:
@@ -658,7 +673,7 @@ class Agent:
         result.messages[:] = [message for message in result.messages if not is_memory_context(message)]
         budget = self.memory_index_max_tokens
         if self.max_context_tokens is not None:
-            capacity = self.context_settings.input_limit(self.max_context_tokens)
+            capacity = self._input_capacity(self.max_context_tokens)
             budget = min(budget, capacity // 10)
         message = load_memory_index(self.environment.cwd, max_tokens=budget)
         if message is not None:
@@ -764,11 +779,13 @@ class Agent:
         started = perf_counter()
         prompt_estimate = self._request_size(result, calibrated=False)
         output_budget = getattr(self.model, "max_output_tokens", None)
+        reasoning = reasoning_for(self.model)
 
         def record_call(usage: TokenUsage | None = None, finish_reason: str | None = None,
                         reasoning_tokens: int | None = None) -> None:
             result.model_calls.append(ModelCall(step, round(perf_counter() - started, 3), usage,
-                                               prompt_estimate, finish_reason, output_budget, reasoning_tokens))
+                                               prompt_estimate, finish_reason, output_budget, reasoning_tokens,
+                                               reasoning.reasoning_effort, reasoning.thinking_budget))
 
         try:
             reply = self.model.query(result.messages)

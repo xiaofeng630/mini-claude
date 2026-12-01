@@ -11,7 +11,7 @@ import pytest
 
 from repopilot.memory.consolidator import MemoryConsolidator
 from repopilot.memory.raw_store import RawMemoryStore
-from repopilot.model import LitellmModel
+from repopilot.model import LitellmModel, ReasoningSettings
 
 
 KEY = "shared-test-key-123456789"
@@ -23,7 +23,7 @@ def script(monkeypatch):
     spec = importlib.util.spec_from_file_location("inspect_consolidation_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "load_settings", lambda: ("openai/test", "https://example.test", KEY, 32000))
+    monkeypatch.setattr(module, "load_settings", lambda **_: ("openai/test", "https://example.test", KEY, 32000, ReasoningSettings()))
     return module
 
 
@@ -196,7 +196,7 @@ def test_invalid_output_path_is_rejected_before_spending_api_request(script, kin
 def test_configuration_respects_model_window_before_sending_request(script, monkeypatch, capsys):
     completion = Mock(side_effect=lambda **options: provider_reply(options))
     monkeypatch.setattr(litellm, "completion", completion)
-    monkeypatch.setattr(script, "load_settings", lambda: ("openai/test", "https://example.test", KEY, 10000))
+    monkeypatch.setattr(script, "load_settings", lambda **_: ("openai/test", "https://example.test", KEY, 10000, ReasoningSettings()))
     monkeypatch.setattr("sys.argv", ["inspect_consolidation.py", "--scenario", "ADD", "--response-mode", "json_schema",
                                      "--max-output-tokens", "8192", "--timeout", "180"])
     assert script.main() == 0
@@ -209,7 +209,7 @@ def test_configuration_respects_model_window_before_sending_request(script, monk
 def test_unusable_model_window_still_refuses_request(script, monkeypatch, capsys):
     completion = Mock(side_effect=lambda **options: provider_reply(options))
     monkeypatch.setattr(litellm, "completion", completion)
-    monkeypatch.setattr(script, "load_settings", lambda: ("openai/test", "https://example.test", KEY, 4096))
+    monkeypatch.setattr(script, "load_settings", lambda **_: ("openai/test", "https://example.test", KEY, 4096, ReasoningSettings()))
     monkeypatch.setattr("sys.argv", ["inspect_consolidation.py", "--scenario", "ADD"])
     assert script.main() == 2
     report = json.loads(capsys.readouterr().out)
@@ -218,7 +218,7 @@ def test_unusable_model_window_still_refuses_request(script, monkeypatch, capsys
 
 
 def test_explicit_model_request_options_are_forwarded(script, monkeypatch, capsys):
-    monkeypatch.setattr(script, "load_settings", lambda: ("openai/test", "https://example.test", KEY, 64000))
+    monkeypatch.setattr(script, "load_settings", lambda **_: ("openai/test", "https://example.test", KEY, 64000, ReasoningSettings()))
     completion = Mock(side_effect=lambda **options: provider_reply(options))
     monkeypatch.setattr(litellm, "completion", completion)
     monkeypatch.setattr("sys.argv", ["inspect_consolidation.py", "--scenario", "ADD", "--response-mode", "json_schema",

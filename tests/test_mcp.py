@@ -23,7 +23,7 @@ from repopilot.mcp.adapter import bounded_result, function_name, result_payload,
 from repopilot.mcp.client import ServerConnection
 from repopilot.mcp.config import ServerConfig, load_config
 from fixtures.mcp_server import HTTPFixture
-from repopilot.model import TextReply, parse_reply
+from repopilot.model import ReasoningSettings, TextReply, parse_reply
 from repopilot.session_log import read_session
 from repopilot.tools import create_default_executor, create_default_registry
 from repopilot.tools.types import ToolContext
@@ -332,7 +332,7 @@ class ManagerTests(TemporaryHome):
                 return TextReply({"role": "assistant", "content": "42"}, "42")
 
         from repopilot.context import ContextSettings
-        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings())),
+        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
               patch.object(cli, "LitellmModel", Model), patch.object(Path, "cwd", return_value=self.project),
               patch.object(cli.typer, "confirm", side_effect=AssertionError("MCP must not prompt"))):
             result = CliRunner().invoke(cli.app, [], input="Add 12 and 30\n/exit\n")
@@ -379,7 +379,7 @@ class ManagerTests(TemporaryHome):
     @unittest.skipUnless(MACOS, "CLI requires macOS")
     def test_cli_exception_still_closes_servers(self):
         from repopilot.context import ContextSettings
-        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings())),
+        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
               patch.object(cli, "LitellmModel", side_effect=RuntimeError("mock model setup failed")),
               patch.object(Path, "cwd", return_value=self.project)):
             result = CliRunner().invoke(cli.app, [], input="Add numbers\n")

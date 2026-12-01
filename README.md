@@ -85,6 +85,35 @@ a task. If you have an older project-root `settings.json` or `.repopilot.json`,
 transfer its values into the shared file. The root `.repopilot.json` stays
 Git-ignored.
 
+The example file leaves `reasoning` empty. For Alibaba Cloud Token Plan with
+`openai/glm-5.2`, you can set these fields in the shared settings file.
+
+```json
+{
+  "reasoning": {
+    "reasoning_effort": "medium",
+    "thinking_budget": 8192
+  }
+}
+```
+
+Omit either field to use the provider default for that field. An empty or absent
+`reasoning` object preserves the existing request. RepoPilot accepts
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max` as effort
+values and a positive integer for the thinking budget. Use an `openai/` model
+identifier and check which settings and combinations your endpoint supports.
+The static settings apply to ordinary responses, compaction summaries, and
+structured memory requests. Session logs record the requested effort and
+budget for ordinary model calls, summarization, and memory-processing calls.
+Model request logs at INFO record the parameters for each configured request.
+
+On GLM-5.2, sending `thinking_budget` gives thinking its own allowance and leaves
+`max_tokens` available for the answer. Without `thinking_budget`, reasoning and
+answer tokens share `max_tokens`. RepoPilot continues to send the configured
+`context.reserved_output_tokens` as `max_tokens` for ordinary requests. Summaries
+and structured calls keep their own output caps. Other models may differ in how
+they interpret these fields. [Alibaba Cloud OpenAI-compatible Chat API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)
+
 To summarize a saved compaction event, pass the session path and step to either
 experiment script. The default output directory is `summary_comparison/`.
 
@@ -106,7 +135,7 @@ If the cleaned context still exceeds the summary threshold, the same model summa
 
 A summary must reduce the request by at least 10% and fit below 90% of the summary trigger (72% of the input budget with the default threshold). Its output token allowance is also bounded by the room remaining after retained messages and tool schemas. If the retained request and recent messages leave insufficient room, RepoPilot reports an error before asking for a summary; reduce `keep_recent_turns` or output limits, or check the configured model window. A summary that is shorter but still above the target is rejected without replacing history or making a blind second summary call.
 
-The input budget is `max_context_tokens - reserved_output_tokens - safety_margin_tokens`; estimates include tool schemas. Usage calibration uses the median of valid samples from the last nine model calls, requires at least three samples, and limits the multiplier to between one and two. A single abnormal Usage value therefore cannot inflate subsequent estimates indefinitely. Invalid samples are ignored for calibration; original usage and cost accounting remain unchanged. Each `model_call` records both estimated input and reported usage for comparison. Optional settings can be added to the shared `settings.json`:
+The input budget is `max_context_tokens - reserved_output_tokens - safety_margin_tokens - thinking_budget`, with zero extra reserve when `thinking_budget` is absent. The cleanup and summarization thresholds apply to that input budget. For example, a 128,000-token window with 8,192 answer tokens and a 1,024-token safety margin leaves 118,784 input tokens without a separate thinking budget and 110,592 with an 8,192-token thinking budget. Estimates include tool schemas. Usage calibration uses the median of valid samples from the last nine model calls, requires at least three samples, and limits the multiplier to between one and two. A single abnormal Usage value therefore cannot inflate subsequent estimates indefinitely. Invalid samples are ignored for calibration; original usage and cost accounting remain unchanged. Each `model_call` records both estimated input and reported usage for comparison. Optional settings can be added to the shared `settings.json`:
 
 ```json
 {

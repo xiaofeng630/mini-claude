@@ -104,12 +104,15 @@ class ContextSettings:
         return cls(**data)
 
     def output_reserve(self, window: int) -> int:
+        """Return the request's max_tokens, excluding any separate thinking budget."""
         return self.reserved_output_tokens or min(4096, max(1, window // 10))
 
-    def input_limit(self, window: int) -> int:
+    def input_limit(self, window: int, *, thinking_budget: int = 0) -> int:
         """从总窗口扣除输出预留和安全余量，返回可用输入 Token 数。"""
-        limit = window - self.output_reserve(window) - self.margin(window)
+        limit = window - self.output_reserve(window) - thinking_budget - self.margin(window)
         if limit <= 0:
+            if thinking_budget:
+                raise ValueError("Context window must exceed reserved output tokens, thinking budget and safety margin")
             raise ValueError("Context window must exceed reserved output tokens and safety margin")
         return limit
 
@@ -231,13 +234,16 @@ def split_for_summary(messages: list[dict], keep_recent_turns: int,
     return older, recent
 
 
-def summary_source(messages: list[dict], max_context_tokens: int, *, safety_margin: int = 0) -> str:
+def summary_source(messages: list[dict], max_context_tokens: int, *, safety_margin: int = 0,
+                   thinking_budget: int = 0, max_output_tokens: int | None = None) -> str:
     """生成预算内的历史 JSON，仅缩短副本中的正文或工具参数。
 
     Args:
         messages: 首条为 system 的待摘要消息，system 不序列化进历史正文。
         max_context_tokens: 摘要模型的完整上下文窗口。
         safety_margin: 摘要请求另外预留的输入安全余量。
+        thinking_budget: 独立于摘要正文的思考额度。
+        max_output_tokens: 调用方为摘要正文设置的更小上限。
 
     Returns:
         供摘要模型作为 user 内容读取的 JSON 字符串。
@@ -246,13 +252,15 @@ def summary_source(messages: list[dict], max_context_tokens: int, *, safety_marg
         ContextBudgetError: 没有可继续缩短的字段且请求仍超过摘要预算。
     """
     history = deepcopy(messages[1:])
+    output = summary_output_tokens(max_context_tokens)
+    if max_output_tokens is not None:
+        output = min(output, max_output_tokens)
     budget = min(int(max_context_tokens * 0.65),
-                 max_context_tokens - summary_output_tokens(max_context_tokens) - safety_margin)
+                 max_context_tokens - output - thinking_budget - safety_margin)
     # JSON 历史作为 user 文本会再经过一次转义，需按真实摘要请求的形状估算。
     def encoded_request() -> tuple[str, int]:
         source = json.dumps(history, ensure_ascii=False)
-        size = estimate_tokens([{"role": "system", "content": SUMMARY_INSTRUCTION},
-                                {"role": "user", "content": source}])
+        size = estimate_tokens(summary_messages(source))
         return source, size
 
     source, size = encoded_request()

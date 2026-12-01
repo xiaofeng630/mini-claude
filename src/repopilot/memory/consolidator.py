@@ -21,7 +21,7 @@ from repopilot.memory.extractor import (
     _redact, _sensitive, _strict_json, _usage,
 )
 from repopilot.memory.raw_store import RawMemoryRecord, _encode, _identity
-from repopilot.model import LitellmModel, TokenUsage
+from repopilot.model import LitellmModel, TokenUsage, reasoning_for
 
 
 _CANDIDATE_FIELDS = EXTRACTION_SCHEMA["properties"]["candidates"]["items"]["properties"]
@@ -287,15 +287,18 @@ class MemoryConsolidator:
         self._debug_home = debug_home
         config = config if config is not None else ConsolidationConfig()
         output = output_limit(config.max_output_tokens, config.max_context_tokens)
-        limit = input_limit(config.max_input_tokens, output, config.max_context_tokens)
+        reasoning_reserve = reasoning_for(model).reserved_tokens
+        limit = input_limit(config.max_input_tokens, output + reasoning_reserve, config.max_context_tokens)
         if limit <= 0:
             raise ConsolidationError("input_budget_exceeded", details={
                 "max_context_tokens": config.max_context_tokens, "max_output_tokens": output,
-                "safety_tokens": CONTEXT_SAFETY_TOKENS})
+                "safety_tokens": CONTEXT_SAFETY_TOKENS, "thinking_budget": reasoning_reserve})
         self.config = replace(config, max_output_tokens=output, max_input_tokens=limit)
 
     def _input_limit(self):
-        return input_limit(self.config.max_input_tokens, self.config.max_output_tokens, self.config.max_context_tokens)
+        return input_limit(self.config.max_input_tokens,
+                           self.config.max_output_tokens + reasoning_for(self.model).reserved_tokens,
+                           self.config.max_context_tokens)
 
     def prepare_messages(self, records: list[RawMemoryRecord], memories: list[LongTermMemory], *,
                          as_of: datetime | None = None) -> list[dict]:
