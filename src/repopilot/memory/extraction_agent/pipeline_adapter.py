@@ -23,7 +23,7 @@ class AgentPipelineExtractor:
         investigation = self.investigator.run(log, boundary)
         diagnostic = {key: investigation[key] for key in ("status", "stop_reason", "usage", "evidence_coverage")}
         for key in ("failure_stage", "request_error", "request_errors", "decision_error", "decision_errors", "recovery",
-                    "report_validation", "debug_snapshot_paths"):
+                    "report_validation", "evidence_backcheck", "debug_snapshot_paths"):
             if key in investigation:
                 diagnostic[key] = investigation[key]  # Bounded metadata only; never model text.
         report.extraction_input["investigation"] = diagnostic
@@ -43,6 +43,8 @@ class AgentPipelineExtractor:
             audit = {key: item[key] for key in ("source_index", "candidate_index", "disposition", "reason", "evidence_mapping")}
             if item["finding"] is not None:
                 audit.update({key: item["finding"][key] for key in ("event_ids", "evidence_ids", "verification")})
+            if "evidence_gap" in item:
+                audit["evidence_gap"] = item["evidence_gap"]
             audits.append(audit)
         conversion = {"status": converted.status, "counts": dict(Counter(
             item["disposition"] for item in converted.candidate_provenance)), "candidates": audits}

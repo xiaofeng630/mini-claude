@@ -19,9 +19,12 @@ from repopilot.memory.raw_store import RawMemoryRecord, _encode, _identity, _utc
 from .investigation_protocol import REPORT_SCHEMA
 from .journal import Journal, resolve_evidence
 from .models import EvidenceRef
-from .retrieval import TrajectoryTools
+from .read_coverage import quote_in_ranges, verified_ranges
+from .retrieval import TrajectoryTools, _text
 from .user_sources import UserSources
 
+
+DEFAULT_EVIDENCE_NODES = 100000
 
 _FINDING_SCHEMA = deepcopy(REPORT_SCHEMA["properties"]["potential_memories"]["items"])
 _FINDING_SCHEMA["properties"]["verification"] = {
@@ -81,7 +84,7 @@ def _pointers(value):
         pointer, child = item
         if len(pointer) > 512:  # Same maximum accepted by read_event.
             continue
-        yield pointer
+        yield pointer, child
         if isinstance(child, (dict, list)):
             stack.append(_children(pointer, child))
 
@@ -156,10 +159,10 @@ class _EvidenceCatalog:
                             decoded = _strict_json(value) if isinstance(value, str) else value
                         except (ValueError, RecursionError):
                             decoded = None
-                        pointers = (pointer for pointer in _pointers(decoded) if pointer)
+                        pointers = ((pointer, child) for pointer, child in _pointers(decoded) if pointer)
                     else:
-                        pointers = ("",)
-                    for pointer in pointers:
+                        pointers = (("", None),)
+                    for pointer, child in pointers:
                         if self.nodes_left <= 0:
                             raise ReportConversionError("evidence_resolution_limit")
                         self.nodes_left -= 1
@@ -167,24 +170,65 @@ class _EvidenceCatalog:
                         identifier = evidence["evidence_id"]
                         if identifier in wanted:
                             if not projected:
-                                resolve_evidence(self.journal.path, source.reference, boundary=self.boundary)
+                                child = resolve_evidence(self.journal.path, source.reference, boundary=self.boundary)
                             mapped = {**evidence, "event_id": event_id, "canonical_event_id": source.canonical_id,
-                                      "complete": source.complete and not pointer}
+                                      "complete": source.complete, "total_chars": len(_text(child))}
                             self.resolved[identifier] = result[identifier] = mapped
                         if wanted <= result.keys():
                             return result
         return result
 
 
+def evidence_grade(item, mapped, events, read_ids, read_ranges, *, legacy=False):
+    """Grade source structure and read coverage. User eligibility is checked separately."""
+    ids = list(dict.fromkeys(value["canonical_event_id"] for value in mapped.values()))
+    proposed = "user_stated" if item["kind"] == "user_preference" else "verified"
+    if legacy:
+        # Older reports attest full roots through their host-generated level.
+        # They cannot prove coverage of a field or of a quote within a partial read.
+        if item["verification"] != "evidence_read":
+            return "unverified", item["verification"], None
+        if not all(key in read_ids and value["complete"] and not value["value_pointer"]
+                   for key, value in mapped.items()):
+            return "unverified", "incomplete_or_unconfirmed_read", None
+    else:
+        ranges = {key: verified_ranges(read_ranges, key, value["total_chars"]) if key in read_ids else []
+                  for key, value in mapped.items()}
+        if proposed == "user_stated":
+            if not any(not value["value_pointer"] and quote_in_ranges(
+                    events[value["canonical_event_id"]]["content"], item["user_quote"], ranges[key])
+                    for key, value in mapped.items()):
+                return "unverified", "user_quote_not_fully_read", "user_quote_not_fully_read"
+            if not all(ranges.values()):
+                return "unverified", "evidence_not_read", "evidence_not_read"
+        elif not all(value["complete"] for value in mapped.values()):
+            return "unverified", "incomplete_original_evidence", "incomplete_original_evidence"
+    try:
+        _validate_evidence({"evidence_ids": ids, "evidence_status": proposed}, events, set())
+    except ExtractionError as error:
+        gap = error.details.get("reason", error.code)
+        if gap == "unlinked_verified_tool_result":
+            result = events[error.details["event_id"]]
+            if result.get("call_event_id") and result["call_event_id"] not in ids:
+                gap = "missing_tool_input"
+        return "unverified", error.code, gap
+    if not legacy and proposed == "verified":
+        if not all(ranges.values()):
+            return "unverified", "evidence_not_read", "evidence_not_read"
+        if any(ranges[key] != [[0, value["total_chars"]]] for key, value in mapped.items()):
+            return "unverified", "incomplete_read_range", "incomplete_read_range"
+    return proposed, "legacy_evidence_validated" if legacy else "evidence_validated", None
+
+
 class InvestigationReportConverter:
     """Convert one complete, snapshot-bound investigation without persisting it.
 
     Strong statuses require host read coverage plus the shared Raw Memory
-    evidence validator. Reference-only, partial and unpaired evidence stays
-    explicitly unverified. Missing/illegal references are skipped, never guessed.
+    evidence validator. A user quote can be covered within a partial message.
+    Missing or illegal references are skipped, never guessed.
     """
 
-    def __init__(self, *, max_evidence_nodes=100000, secrets=()):
+    def __init__(self, *, max_evidence_nodes=DEFAULT_EVIDENCE_NODES, secrets=()):
         if type(max_evidence_nodes) is not int or not 1 <= max_evidence_nodes <= 1000000:
             raise ValueError("Invalid max_evidence_nodes")
         if not isinstance(secrets, (tuple, list)) or any(not isinstance(value, str) for value in secrets):
@@ -221,7 +265,8 @@ class InvestigationReportConverter:
         sources = UserSources(journal, tools, boundary, trusted_user_event_ids)
         catalog = _EvidenceCatalog(journal, boundary, tools, self.max_evidence_nodes)
         coverage = investigation.get("evidence_coverage", {})
-        read_ids = coverage.get("read_evidence_ids", []) if isinstance(coverage, dict) else []
+        coverage = coverage if isinstance(coverage, dict) else {}
+        read_ids = coverage.get("read_evidence_ids", [])
         read_ids = set(read_ids) if isinstance(read_ids, list) and all(isinstance(value, str) for value in read_ids) else set()
         candidates, provenance, seen = [], [], {}
         for index, item in enumerate(report["potential_memories"]):
@@ -262,18 +307,10 @@ class InvestigationReportConverter:
                 if not eligible or not quote.strip() or not any(quote in catalog.events[identifier]["content"] for identifier in ids):
                     audit["reason"] = "unconfirmed_user_preference"
                     continue
-            evidence_status, reason = "unverified", item["verification"]
-            full_read = (item["verification"] == "evidence_read" and set(item["evidence_ids"]) <= read_ids
-                         and all(value["complete"] for value in mapped.values()))
-            if full_read:
-                proposed = "user_stated" if item["kind"] == "user_preference" else "verified"
-                try:
-                    _validate_evidence({"evidence_ids": ids, "evidence_status": proposed}, catalog.events, set())
-                    evidence_status, reason = proposed, "legacy_evidence_validated"
-                except ExtractionError as error:
-                    reason = error.code
-            elif item["verification"] == "evidence_read":
-                reason = "incomplete_or_unconfirmed_read"
+            evidence_status, reason, gap = evidence_grade(
+                item, mapped, catalog.events, read_ids, coverage.get("read_ranges"), legacy="read_ranges" not in coverage)
+            if gap:
+                audit["evidence_gap"] = gap
             content = item["content"]
             if evidence_status == "unverified":
                 content = "[unverified; investigation=" + item["verification"] + "] " + content

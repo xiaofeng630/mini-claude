@@ -96,7 +96,11 @@ def test_autonomous_multiround_loop_searches_reads_and_reports_long_evidence(jou
         return report(finding(read["event_id"], read["evidence_id"]),
                       finding(seed["event_id"], seed["evidence_id"], kind="user_preference", quote="preserve configuration files"))
 
-    model = Model(tool("list_events"), search, read, finish)
+    def retain_bounded_findings(messages):
+        assert json.loads(messages[-1]["content"])["evidence_backcheck_feedback"]["gaps"]
+        return finish(messages[:-1])
+
+    model = Model(tool("list_events"), search, read, finish, retain_bounded_findings)
     path = journal.write()
     before, files = path.read_bytes(), set(path.parent.iterdir())
     result = MemoryInvestigationAgent(model, CONFIG).run(path, "t1")
@@ -380,10 +384,15 @@ def test_valuable_candidate_reads_only_missing_fact_and_then_finishes(journal):
 
     # Place the proof beyond the search excerpt, while leaving one small range
     # sufficient to retrieve it. No source/command body traversal is needed.
-    model = Model(tool("search_events", query="FACT:"), backcheck, finish)
+    def retain_bounded_finding(messages):
+        assert json.loads(messages[-1]["content"])["evidence_backcheck_feedback"]["gaps"]
+        return finish(messages[:-1])
+
+    model = Model(tool("search_events", query="FACT:"), backcheck, finish, retain_bounded_finding)
     result = run(journal, model)
     assert result["status"] == "complete" and result["usage"]["tool_calls"] == 2
     assert [entry["tool"] for entry in result["tool_trace"]] == ["search_events", "read_event"]
+    assert result["report"]["potential_memories"][0]["verification"] == "partial_evidence"
 
 
 def test_progress_intent_without_result_returns_incomplete_not_verified_fact(journal):
@@ -681,6 +690,55 @@ def test_live_cli_prints_safe_request_diagnostics_and_keeps_request_options(jour
 
 def test_successful_run_does_not_add_request_error_diagnostics(journal):
     assert "request_error" not in run(journal, Model(report()))
+
+
+@pytest.mark.parametrize("pages,ranges,complete", [
+    ([(4, 8), (0, 4)], [[0, 8]], True),
+    ([(0, 5), (3, 8), (2, 4)], [[0, 8]], True),
+    ([(0, 3), (4, 8), (0, 3)], [[0, 3], [4, 8]], False),
+    ([(0, 8), (1, 2), (0, 8)], [[0, 8]], True),
+])
+def test_read_coverage_merges_only_observed_character_ranges(pages, ranges, complete):
+    from repopilot.memory.extraction_agent.read_coverage import ReadCoverage
+
+    coverage = ReadCoverage()
+    for start, end in pages:
+        is_complete = coverage.observe({"evidence_id": "root", "text": "字" * (end - start),
+                                        "start": start, "total_chars": 8})
+    coverage.observe({"evidence_id": "projected", "text": "字", "start": 0, "total_chars": 1})
+    coverage.observe({"evidence_id": "root", "snippet": "untrusted projection"})
+    assert is_complete is complete
+    assert coverage.for_citations({"root", "projected"}) == {
+        "root": {"total_chars": 8, "ranges": ranges},
+        "projected": {"total_chars": 1, "ranges": [[0, 1]]},
+    }
+
+
+def test_cited_read_beyond_diagnostic_preview_reaches_converter(journal):
+    from repopilot.memory.extraction_agent.investigator import _Investigation
+    from repopilot.memory.extraction_agent.report_conversion import InvestigationReportConverter
+
+    for number in range(60):
+        journal.result(journal.call(str(number), command="pytest"), {"returncode": 0, "output": str(number)})
+    path = journal.write()
+    investigation = _Investigation(Model(), CONFIG, path, "t1", ())
+    reads = []
+    for event in investigation.tools._events:
+        pair = [investigation.tools.read_event(event.event_id, part=part) for part in ("input", "output")]
+        reads.append(pair)
+        for item in pair:
+            investigation._observe(item)
+    input_read, output_read = max(reads, key=lambda pair: pair[1]["evidence_id"])
+    item = finding(output_read["event_id"], output_read["evidence_id"])
+    item["evidence_ids"].append(input_read["evidence_id"])
+    assert investigation._validate_report(report(item)["decision"]["report"])["valid"]
+    result = investigation._result("complete", "report_submitted")
+    coverage = result["evidence_coverage"]
+    assert coverage["read_evidence_count"] == 121
+    assert len(coverage["read_evidence_ids"]) > 50
+    assert set(coverage["read_ranges"]) == set(item["evidence_ids"])
+    converted = InvestigationReportConverter().convert(result, path, "t1")
+    assert converted.raw_memory.extraction.candidates[0].evidence_status == "verified"
 
 
 def test_unknown_or_unseen_report_evidence_is_excluded(journal):

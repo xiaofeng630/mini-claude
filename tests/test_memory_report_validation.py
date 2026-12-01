@@ -191,6 +191,93 @@ def test_report_feedback_cannot_be_used_as_new_evidence_or_a_tool_request(journa
     assert result["report_validation"]["repairs"] == 1
 
 
+@pytest.mark.parametrize("first_part,gap", [("output", "missing_tool_input"), ("input", "missing_tool_result")])
+def test_report_backcheck_can_read_and_cite_the_missing_half_of_a_tool_pair(journal, first_part, gap):
+    from repopilot.memory.extraction_agent.report_conversion import InvestigationReportConverter
+    from test_memory_investigator import observation
+
+    journal.result(journal.call(command="pytest"), {"returncode": 0, "output": "2 passed"})
+    other_part = "input" if first_part == "output" else "output"
+    reads = []
+
+    def first_read(messages):
+        event = observation(messages)["items"][0]["event_id"]
+        return tool("read_event", event_id=event, part=first_part, value_pointer="/output" if first_part == "output" else "")
+
+    def submit(messages):
+        reads.append(observation(messages))
+        candidate = finding(reads[0]["event_id"])
+        candidate["evidence_ids"] = [item["evidence_id"] for item in reads]
+        return report(candidate)
+
+    def fill_gap(messages):
+        feedback = json.loads(messages[-1]["content"])["evidence_backcheck_feedback"]
+        assert feedback["gaps"] == [{"candidate_index": 0, "reason": gap, "event_ids": [reads[0]["event_id"]]}]
+        return tool("read_event", event_id=feedback["gaps"][0]["event_ids"][0], part=other_part,
+                    value_pointer="/output" if other_part == "output" else "")
+
+    result = run(journal, Model(tool("list_events"), first_read, submit, fill_gap, submit))
+    assert result["status"] == "complete" and result["usage"]["tool_calls"] == 3
+    assert result["evidence_backcheck"]["gaps"][0]["reason"] == gap
+    converted = InvestigationReportConverter().convert(result, journal.path, "t1")
+    assert converted.raw_memory.extraction.candidates[0].evidence_status == "verified"
+
+
+def test_report_backcheck_completes_a_quote_across_user_read_pages(journal):
+    from repopilot.memory.extraction_agent.report_conversion import InvestigationReportConverter
+
+    quote = "Always preserve configuration files."
+    request = "Task: " + "x" * 500 + " " + quote + " " + "context " * 100
+    journal.records[1]["message"]["content"] = request
+    journal.records[2]["current_task"] = request.removeprefix("Task: ")
+
+    def submit(messages):
+        user = seed(messages)
+        return report(finding(user["event_id"], user["evidence_id"], kind="user_preference", quote=quote))
+
+    def fill_gap(messages):
+        feedback = json.loads(messages[-1]["content"])["evidence_backcheck_feedback"]
+        user = seed(messages)
+        assert feedback["gaps"] == [{"candidate_index": 0, "reason": "user_quote_not_fully_read",
+                                     "event_ids": [user["event_id"]]}]
+        return tool("read_user_message", event_id=feedback["gaps"][0]["event_ids"][0], start=user["next_start"], length=40)
+
+    result = run(journal, Model(submit, fill_gap, submit))
+    assert result["status"] == "complete" and result["usage"]["tool_calls"] == 1
+    assert result["report"]["potential_memories"][0]["verification"] == "partial_evidence"
+    converted = InvestigationReportConverter().convert(result, journal.path, "t1")
+    assert converted.raw_memory.extraction.candidates[0].evidence_status == "user_stated"
+
+
+@pytest.mark.parametrize("budget", ["no_room", "resubmit"])
+def test_incomplete_tool_pair_stays_weak_when_backcheck_cannot_complete(journal, budget):
+    from repopilot.memory.extraction_agent.report_conversion import InvestigationReportConverter
+
+    journal.result(journal.call())
+    candidate = {}
+
+    def read_input(messages):
+        event = json.loads(messages[-1]["content"])["result"]["items"][0]
+        return tool("read_event", event_id=event["event_id"])
+
+    def submit(messages):
+        read = json.loads(messages[-1]["content"])["result"]
+        candidate.update(finding(read["event_id"], read["evidence_id"]))
+        return report(candidate)
+
+    def resubmit(messages):
+        assert json.loads(messages[-1]["content"])["evidence_backcheck_feedback"]["gaps"]
+        return report(candidate)
+
+    config = replace(CONFIG, max_rounds=3 if budget == "no_room" else 6)
+    model = Model(tool("list_events"), read_input, submit, resubmit)
+    result = run(journal, model, config)
+    assert result["status"] == "complete" and result["usage"]["tool_calls"] == 2
+    assert len(model.calls) == (3 if budget == "no_room" else 4)
+    converted = InvestigationReportConverter().convert(result, journal.path, "t1")
+    assert converted.raw_memory.extraction.candidates[0].evidence_status == "unverified"
+
+
 def test_interrupted_report_repair_is_accounted_without_losing_validation_history(journal):
     result = run(journal, Model(invalid_report, KeyboardInterrupt()))
     assert result["status"] == "incomplete" and result["stop_reason"] == "interrupted"

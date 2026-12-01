@@ -64,6 +64,17 @@ def convert(journal, data, task="t1", **kwargs):
     return InvestigationReportConverter().convert(data, journal.path, task, extracted_at=WHEN, **kwargs)
 
 
+def with_observed_ranges(data, *pages):
+    from repopilot.memory.extraction_agent.read_coverage import ReadCoverage
+
+    coverage = ReadCoverage()
+    for page in pages:
+        coverage.observe(page)
+    data["evidence_coverage"] = {"read_evidence_ids": list(coverage.values),
+                                 "read_ranges": coverage.for_citations(set(coverage.values))}
+    return data
+
+
 def test_complete_pair_matches_legacy_schema_and_validator_without_writes(journal):
     tools = TrajectoryTools(journal.path, "t1")
     item = paired(tools)
@@ -176,6 +187,89 @@ def test_confirmed_original_user_maps_to_user_stated(journal):
     result = convert(journal, result_for(tools, item))
     assert result.raw_memory.extraction.candidates[0].evidence_status == "user_stated"
     assert result.candidate_provenance[0]["finding"]["user_quote"] == item["user_quote"]
+
+
+@pytest.mark.parametrize("skip,expected", [(0, "user_stated"), (1, "unverified")])
+def test_preference_quote_must_fit_in_a_contiguous_observed_range(journal, skip, expected):
+    tools = TrajectoryTools(journal.path, "t1")
+    user = tools.get_user_messages()["items"][0]
+    quote = "preserve configuration"
+    start = user["content"].index(quote)
+    first = tools.read_user_message(user["event_id"], start=start, length=8)
+    second = tools.read_user_message(user["event_id"], start=start + 8 + skip, length=len(quote) - 8 - skip)
+    item = finding([user["event_id"]], [user["evidence_id"]], "partial_evidence", kind="user_preference", quote=quote)
+    result = convert(journal, with_observed_ranges(result_for(tools, item), first, second))
+    assert result.raw_memory.extraction.candidates[0].evidence_status == expected
+    if skip:
+        assert result.candidate_provenance[0]["reason"] == "user_quote_not_fully_read"
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("full", "verified"), ("partial", "unverified"), ("unread", "unverified"), ("legacy", "unverified"),
+    ("truncated", "unverified"), ("compacted", "unverified"), ("missing input", "unverified"),
+    ("missing result", "unverified"), ("invalid ranges", "unverified"),
+])
+def test_projected_tool_evidence_requires_coverage_and_an_intact_explicit_pair(journal, case, expected):
+    payload = {"returncode": 0, "output": "pytest observations"}
+    if case in ("truncated", "compacted"):
+        payload["output_" + case] = True
+    journal.records[-1]["message"]["content"] = json.dumps(payload)
+    journal.write()
+    tools = TrajectoryTools(journal.path, "t1")
+    event = tools.list_events()["items"][0]["event_id"]
+    command = tools.read_event(event, part="input")
+    output = tools.read_event(event, part="output", value_pointer="/output", length=3 if case == "partial" else 100)
+    citations = [command, output]
+    if case == "missing input":
+        citations.remove(command)
+    elif case == "missing result":
+        citations.remove(output)
+    item = finding([event], [page["evidence_id"] for page in citations])
+    data = result_for(tools, item)
+    if case != "legacy":
+        with_observed_ranges(data, *([command] if case == "unread" else citations))
+    if case == "invalid ranges":
+        data["evidence_coverage"]["read_ranges"][output["evidence_id"]]["ranges"] = [[0, 100]]
+    result = convert(journal, data)
+    assert result.raw_memory.extraction.candidates[0].evidence_status == expected
+    if case in ("missing input", "missing result"):
+        assert result.candidate_provenance[0]["evidence_gap"] == (
+            "missing_tool_input" if case == "missing input" else "missing_tool_result")
+
+
+def test_complete_projection_cannot_verify_a_result_against_a_different_call(journal):
+    journal.result(journal.call("other", command="pytest"), {"returncode": 0, "output": "7 passed"})
+    journal.write()
+    tools = TrajectoryTools(journal.path, "t1")
+    first, second = [item["event_id"] for item in tools.list_events()["items"]]
+    command = tools.read_event(first, part="input")
+    output = tools.read_event(second, part="output", value_pointer="/output")
+    item = finding([first, second], [command["evidence_id"], output["evidence_id"]])
+    result = convert(journal, with_observed_ranges(result_for(tools, item), command, output))
+    assert result.raw_memory.extraction.candidates[0].evidence_status == "unverified"
+    assert result.candidate_provenance[0]["reason"] == "unlinked_verified_tool_result"
+
+
+@pytest.mark.parametrize("case", ["unconfirmed_user", "invented_quote", "invented_evidence"])
+def test_read_ranges_cannot_supply_missing_provenance_or_invented_references(journal, case):
+    journal.message({"role": "user", "content": "Prefer short reports."})
+    journal.write()
+    tools = TrajectoryTools(journal.path, "t1")
+    users = tools.get_user_messages()["items"]
+    user = users[-1] if case == "unconfirmed_user" else users[0]
+    page = tools.read_user_message(user["event_id"])
+    quote = "Prefer short reports." if case == "unconfirmed_user" else "preserve configuration"
+    if case == "invented_quote":
+        quote = "overwrite configuration"
+    item = finding([user["event_id"]], [user["evidence_id"]], kind="user_preference", quote=quote)
+    data = with_observed_ranges(result_for(tools, item), page)
+    if case == "invented_evidence":
+        invented = "evidence:" + "f" * 64
+        item["evidence_ids"] = [invented]
+        data["evidence_coverage"]["read_evidence_ids"].append(invented)
+        data["evidence_coverage"]["read_ranges"][invented] = {"total_chars": len(page["text"]), "ranges": [[0, len(page["text"])]]}
+    result = convert(journal, data)
+    assert result.status == "rejected" and result.raw_memory is None
 
 
 @pytest.mark.parametrize("content", ["I prefer overwriting configs", "[RepoPilot] user notice",

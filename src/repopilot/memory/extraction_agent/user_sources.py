@@ -4,11 +4,12 @@ from dataclasses import asdict
 
 from .journal import Journal, pointer_value, resolve_evidence
 from .models import TrajectoryError
+from .read_coverage import quote_in_ranges
 
 
 class UserSources:
     def __init__(self, journal: Journal, tools, boundary, trusted_user_event_ids=()):
-        self.sources, self.proof_refs = {}, {}
+        self.sources, self.proof_refs, self.references = {}, {}, {}
         self.path, self.boundary = journal.path, boundary
         self._build(journal, tools, boundary, trusted_user_event_ids)
 
@@ -48,6 +49,8 @@ class UserSources:
                 eligible = classification in ("initial_task_request", "caller_attested_user")
                 self.sources[event_id] = {"source_class": classification, "preference_eligible": eligible,
                                           "origin_hint": hint}
+                if eligible:
+                    self.references[event_id] = journal.reference(item["source_ref"]["line"], item["source_ref"]["pointer"])
                 if proof:
                     self.proof_refs[event_id] = proof
             if page["next_offset"] is None:
@@ -57,6 +60,12 @@ class UserSources:
             raise TrajectoryError("Attested user event ID is outside this task or unavailable")
         if any(self.sources[event_id]["source_class"] == "excluded_application_message" for event_id in requested):
             raise TrajectoryError("Application/history messages cannot be attested as new user preferences")
+
+    def quote_observed(self, event_id, quote, ranges):
+        if not ranges or event_id not in self.references:
+            return False
+        text = resolve_evidence(self.path, self.references[event_id], boundary=self.boundary)
+        return quote_in_ranges(text, quote, ranges)
 
     def annotate(self, item):
         if item["event_id"] in self.proof_refs:

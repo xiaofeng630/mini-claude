@@ -17,11 +17,16 @@ from .decision_parser import DecisionError, parse_decision
 from .investigation_protocol import DECISION_RESPONSE_SCHEMA, DECISION_SCHEMA, INVESTIGATION_PROMPT, TOOL_ARGUMENTS
 from .journal import Journal
 from .models import TrajectoryError
+from .read_coverage import ReadCoverage
+from .report_conversion import DEFAULT_EVIDENCE_NODES, ReportConversionError, _EvidenceCatalog, evidence_grade
 from .retrieval import MAX_RESPONSE_BYTES, TrajectoryTools, encode_response
 from .user_sources import UserSources
 
 
 MAX_REPORT_REPAIRS = 2
+BACKCHECK_READS = {"read_event", "read_user_message"}
+BACKCHECK_GAPS = {"missing_tool_input", "missing_tool_result", "unpaired_verified_tool_call",
+                  "evidence_not_read", "incomplete_read_range", "user_quote_not_fully_read"}
 
 
 @dataclass(frozen=True)
@@ -179,6 +184,7 @@ class _Investigation:
             raise ValueError("trusted_user_event_ids must be scoped user IDs")
         journal = Journal(path)
         boundary = journal.boundary(task)
+        self.journal, self.boundary = journal, boundary
         self.tools = TrajectoryTools.from_journal(journal, boundary)
         self.sources = UserSources(journal, self.tools, boundary, trusted)
         self.model, self.config = model, config
@@ -186,7 +192,8 @@ class _Investigation:
         self.scope = {key: value for key, value in self.tools.overview().items()
                       if key in ("session_id", "task_id", "snapshot_id")}
         self.debug = FailedModelRequests("memory_extraction_agent", model, scope=self.scope, home=debug_home)
-        self.events, self.evidence, self.user_texts = set(), {}, {}
+        self.events, self.evidence = set(), {}
+        self.read_coverage = ReadCoverage()
         self.rounds = self.tool_calls = self.charged = self.reported = self.missing_usage = 0
         self.correction, self.last_reported_call_tokens = 1.0, 0
         self.trace, self.questions = [], []
@@ -196,6 +203,7 @@ class _Investigation:
         self.report_repair_active = False
         self.report_validation_failures = []
         self.last_report_validation = None
+        self.evidence_backcheck = None
         self.retry_pending = self.repair_pending = False
         self.pending_failure = None
         self.report = {"summary": "Investigation did not produce a final report.",
@@ -257,6 +265,8 @@ class _Investigation:
 
     def _observe(self, result):
         # Only observations actually admitted into the model context count.
+        if result.get("snapshot_id", self.scope["snapshot_id"]) != self.scope["snapshot_id"]:
+            return
         if "items" in result:
             for item in result["items"]:
                 self._observe(item)
@@ -270,20 +280,14 @@ class _Investigation:
             return
         self.events.add(event_id)
         if result.get("evidence_id"):
-            has_text = "text" in result or "content" in result or "snippet" in result
-            self.evidence[result["evidence_id"]] = {
-                "event_id": event_id, "read": has_text,
-                "partial": "snippet" in result or result.get("truncated", False)
-                           or result.get("start", 0) != 0
-                           or result.get("eof") is False or result.get("complete") is False,
-            }
+            identifier = result["evidence_id"]
+            entry = self.evidence.setdefault(identifier, {"event_id": event_id, "read": False, "partial": True})
+            entry["read"] |= any(key in result for key in ("text", "content", "snippet"))
+            if self.read_coverage.observe(result):
+                entry["partial"] = False
         for identifier in [result.get("input_evidence_id"), *result.get("output_evidence_ids", [])]:
             if identifier:
                 self.evidence.setdefault(identifier, {"event_id": event_id, "read": False, "partial": True})
-        if result.get("preference_eligible"):
-            text = result.get("text", result.get("content"))
-            if isinstance(text, str):
-                self.user_texts.setdefault(event_id, []).append(text)
 
     def _dispatch(self, action, arguments):
         if action not in TOOL_ARGUMENTS:
@@ -362,13 +366,11 @@ class _Investigation:
                 if not quote.strip():
                     reject("user_quote", "empty_user_quote")
                 elif eligible:
-                    quoted = [identifier for identifier in eligible
-                              if any(quote in text for text in self.user_texts.get(identifier, []))]
+                    quoted = {root for identifier in eligible if (root := self._observed_quote_root(identifier, quote))}
                     if not quoted:
                         reject("user_quote", "user_quote_not_observed")
                     elif evidence_ids and not any(
-                            self.evidence.get(identifier, {}).get("event_id") in quoted
-                            and self.evidence[identifier]["read"] for identifier in evidence_ids):
+                            identifier in quoted and self.evidence[identifier]["read"] for identifier in evidence_ids):
                         reject("evidence_ids", "user_evidence_not_read")
             if issues:
                 rejected += 1
@@ -381,10 +383,59 @@ class _Investigation:
         self.report = {**report, "potential_memories": accepted}
         return {"valid": not errors, "rejected_candidate_count": rejected, "errors": errors}
 
+    def _observed_quote_root(self, event_id, quote):
+        reference = self.sources.references[event_id]
+        evidence_id = self.tools._evidence(reference)["evidence_id"]
+        ranges = self.read_coverage.values.get(evidence_id, {}).get("ranges", [])
+        try:
+            if self.sources.quote_observed(event_id, quote, ranges):
+                return evidence_id
+        except (TrajectoryError, OSError):
+            pass  # An altered source cannot supply a quote.
+        return None
+
+    def _backcheck_gaps(self, submitted, validation):
+        if not validation["valid"]:
+            # Don't compare an unseen quote against unread text to decide whether
+            # to offer a read. Incomplete observed coverage alone qualifies.
+            errors = validation["errors"]
+            if any(error["reason"] != "user_quote_not_observed" for error in errors):
+                return []
+            return [{"candidate_index": index, "reason": "user_quote_not_fully_read",
+                     "event_ids": submitted["potential_memories"][index]["event_ids"]}
+                    for index in sorted({error["candidate_index"] for error in errors})
+                    if any(self.evidence[key]["partial"] for key in submitted["potential_memories"][index]["evidence_ids"])]
+
+        # Reference-only and search-only hypotheses are valid weak findings.
+        # Backcheck claims that already cite original reads and are close to
+        # having enough evidence for a strong grade.
+        catalog = None
+        gaps = []
+        for index, item in enumerate(self.report["potential_memories"]):
+            cited = set(item["evidence_ids"])
+            ranges = self.read_coverage.for_citations(cited)
+            if not ranges:
+                continue
+            if catalog is None:
+                catalog = _EvidenceCatalog(self.journal, self.boundary, self.tools, DEFAULT_EVIDENCE_NODES)
+            try:
+                mapped = catalog.resolve(item["event_ids"], cited)
+            except (ReportConversionError, TrajectoryError, OSError):
+                continue  # Conversion still checks unresolved or stale references.
+            if set(mapped) != cited:
+                continue
+            read_ids = {key for key in cited if self.evidence[key]["read"]}
+            _, _, gap = evidence_grade(item, mapped, catalog.events, read_ids, ranges)
+            if gap in BACKCHECK_GAPS:
+                gaps.append({"candidate_index": index, "reason": gap, "event_ids": item["event_ids"]})
+        return gaps
+
     def _result(self, status, reason):
         questions = list(dict.fromkeys([*self.report["open_questions"], *self.questions]))[:16]
         if status != "complete":
             questions.append(f"Investigation incomplete: {reason}; remaining trajectory may not have been reviewed.")
+        cited = {key for item in self.report["potential_memories"] for key in item["evidence_ids"]}
+        reads = sorted(key for key, value in self.evidence.items() if value["read"])
         result = {**self.scope, "status": status, "stop_reason": reason,
                 "task_overview": self.initial["overview"],
                 "report": {**self.report, "open_questions": questions},
@@ -393,8 +444,9 @@ class _Investigation:
                           "accounting": "max(estimated input + reserved output, reported usage) per call"},
                 "evidence_coverage": {"observed_event_ids": sorted(self.events)[:50], "observed_event_count": len(self.events),
                                       "event_ids_truncated": len(self.events) > 50,
-                                      "read_evidence_ids": sorted(key for key, value in self.evidence.items() if value["read"])[:50],
-                                      "read_evidence_count": sum(item["read"] for item in self.evidence.values())},
+                                      "read_evidence_ids": sorted(set(reads[:50]) | (cited & set(reads))),
+                                      "read_evidence_count": len(reads),
+                                      "read_ranges": self.read_coverage.for_citations(cited)},
                 "tool_trace": self.trace}
         if self.debug.paths:
             result["debug_snapshot_paths"] = self.debug.paths.copy()
@@ -415,6 +467,8 @@ class _Investigation:
             }
             if not self.last_report_validation["valid"] and "failure_stage" not in result:
                 result["failure_stage"] = "report_evidence_validation"
+        if self.evidence_backcheck is not None:
+            result["evidence_backcheck"] = self.evidence_backcheck
         if self.request_retries or self.decision_repairs or self.format_normalizations or self.report_repairs:
             result["recovery"] = {"request_retries": self.request_retries, "decision_repairs": self.decision_repairs,
                                   "format_normalizations": self.format_normalizations, "report_repairs": self.report_repairs}
@@ -481,6 +535,9 @@ class _Investigation:
                 decision, content, fenced = parse_decision(reply)
                 if self.report_repair_active and decision["action"] not in ("report", "report_incomplete"):
                     raise DecisionError("response_validation", "report_required_after_evidence_failure")
+                if (self.evidence_backcheck is not None
+                        and decision["action"] not in BACKCHECK_READS | {"report", "report_incomplete"}):
+                    raise DecisionError("response_validation", "read_or_report_required_after_evidence_feedback")
             except DecisionError as error:
                 captured.fail(error.details["phase"], error=error, code="invalid_model_decision", details=error.details)
                 diagnostic = {**error.details, "round": self.rounds, "response_mode": self.config.response_mode}
@@ -510,6 +567,24 @@ class _Investigation:
             if action in ("report", "report_incomplete"):
                 validation = self._validate_report(decision["report"])
                 self.last_report_validation = validation
+                # One feedback cycle. Leave room for at least one read and a
+                # fresh report under the unchanged round and tool limits.
+                if (action == "report" and self.evidence_backcheck is None and not self.report_repair_active
+                        and self.rounds + 2 <= self.config.max_rounds
+                        and self.tool_calls + 1 < self.config.max_tool_calls):
+                    gaps = self._backcheck_gaps(decision["report"], validation)
+                    if gaps:
+                        self.evidence_backcheck = {"round": self.rounds, "gaps": gaps}
+                        self.messages.append({"role": "user", "content": _json({
+                            "evidence_backcheck_feedback": self.evidence_backcheck,
+                            "instruction": "Use observed IDs and read_event or read_user_message to fill these gaps, "
+                                           "then submit a fresh report with the exact evidence IDs for what you read. "
+                                           "Cite both the input and result of each supporting tool call. "
+                                           "Read enough original user text to contain the entire exact quote. "
+                                           "If evidence remains insufficient, omit the affected claim, "
+                                           "report it with its verification limits, or use report_incomplete.",
+                        })})
+                        continue
                 if not validation["valid"]:
                     captured.fail("report_evidence_validation", code="report_evidence_validation_failed", details=validation)
                     diagnostic = {"round": self.rounds, **validation}
