@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from repopilot.session_log import read_session
 from repopilot.agent import Agent, RunResult
 from repopilot.environment import LocalEnvironment
 from repopilot.model import FinishReply, ModelReply
@@ -26,17 +27,16 @@ with TemporaryDirectory() as directory:
     repo = Path(directory) / "repo"
     repo.mkdir()
     output = Path(directory) / "run.json"
-    verify = "test \"$(cat marker.txt)\" = x"
     try:
-        Agent(InterruptedModel(), LocalEnvironment(repo), 3, approve=lambda _: "").run(
-            "Write marker.txt", verify, output
+        Agent(InterruptedModel(), LocalEnvironment(repo)).run(
+            "Write marker.txt", output=output
         )
     except RuntimeError as error:
         assert str(error) == "simulated model outage"
     else:
         raise AssertionError("Expected a simulated interruption")
 
-    assert json.loads(output.read_text())["status"] == "error"
+    assert read_session(output)["status"] == "error"
     assert (repo / "marker.txt").read_text() == "x"
     try:
         RunResult.load_for_resume(output, Path(directory))
@@ -45,11 +45,10 @@ with TemporaryDirectory() as directory:
     else:
         raise AssertionError("A different project must be rejected")
 
-    result = Agent(ResumedModel(), LocalEnvironment(repo), 1).run("", output=output, resume=output)
+    result = Agent(ResumedModel(), LocalEnvironment(repo)).run("", output=output, resume=output)
     assert result.status == "submitted" and result.steps == 2
-    assert result.verification.observation.returncode == 0
     assert (repo / "marker.txt").read_text() == "x"
-    assert json.loads(output.read_text())["status"] == "submitted"
+    assert read_session(output)["status"] == "submitted"
     try:
         RunResult.load_for_resume(output, repo)
     except ValueError as error:
@@ -57,16 +56,4 @@ with TemporaryDirectory() as directory:
     else:
         raise AssertionError("Completed runs must not be resumed")
 
-with TemporaryDirectory() as directory:
-    repo = Path(directory) / "repo"
-    repo.mkdir()
-    output = Path(directory) / "run.json"
-    first = Agent(InterruptedModel(), LocalEnvironment(repo), 1, approve=lambda _: "").run(
-        "Write marker.txt", output=output
-    )
-    assert first.status == "step_limit" and first.steps == 1
-    second = Agent(ResumedModel(), LocalEnvironment(repo), 1).run("", output=output, resume=output)
-    assert second.status == "submitted" and second.steps == 2
-    assert (repo / "marker.txt").read_text() == "x"
-
-print("PASS: error and step-limit runs resume without repeating commands; wrong projects are rejected")
+print("PASS: failed runs resume without repeating commands; wrong projects are rejected")

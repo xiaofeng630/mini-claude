@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from repopilot.agent import Agent, Verification
+from repopilot.session_log import read_session
+from repopilot.agent import Agent
 from repopilot.environment import LocalEnvironment
 from repopilot.model import FinishReply, ModelReply
 
@@ -30,11 +31,9 @@ class ScriptedModel:
 
 if len(sys.argv) == 2:
     environment = LocalEnvironment(Path(sys.argv[1]))
-    result = Agent(ScriptedModel(), environment, 4).run("修复 add 的计算错误")
+    result = Agent(ScriptedModel(), environment).run("修复 add 的计算错误")
     assert result.status == "submitted"
     assert result.steps == 4
-    result.verification = Verification("python test_calculator.py", environment.execute("python test_calculator.py"))
-    assert result.verification.observation.returncode == 0
     result.save(Path(sys.argv[1]) / "run.json")
     print(f"Summary: {result.summary}")
 else:
@@ -46,17 +45,14 @@ else:
         )
         result = subprocess.run(
             [sys.executable, __file__, directory],
-            input="\n\n\n",
+            input="",
             text=True,
             capture_output=True,
             check=True,
         )
         assert "return a + b" in (repo / "calculator.py").read_text()
-        verification = json.loads((repo / "run.json").read_text())["verification"]
-        assert verification == {
-            "command": "python test_calculator.py",
-            "observation": {"output": "PASS\n", "returncode": 0},
-        }
+        saved = read_session(repo / "run.json")
+        assert json.loads(saved["messages"][-3]["content"]) == {"returncode": 0, "output": "PASS\n"}
         assert "Summary: 已修复加法，并运行测试通过。" in result.stdout
         print(result.stdout)
         print("完整修复流程测试通过！")

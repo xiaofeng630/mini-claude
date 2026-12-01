@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from repopilot.session_log import read_session
 from repopilot.agent import RunResult
 
 
@@ -17,7 +18,7 @@ with TemporaryDirectory() as directory:
         summary="先校验，再扣减库存。",
     )
     run.save(path)
-    saved = json.loads(path.read_text())
+    saved = read_session(path)
     assert saved["status"] == "submitted"
     assert saved["steps"] == 2
     assert saved["messages"] == run.messages

@@ -1,0 +1,12 @@
+{
+  "model": "openai/your-model",
+  "api_base": "https://api.example.com/v1",
+  "api_key": "YOUR_API_KEY",
+  "max_context_tokens": 128000,
+  "context": {
+    "reserved_output_tokens": 8192
+  },
+  "memory": {
+    "extractor_mode": "agent"
+  }
+}

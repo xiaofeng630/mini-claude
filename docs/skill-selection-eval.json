@@ -1,0 +1,35 @@
+{
+  "model": "openai/kimi-k2.6",
+  "mock": false,
+  "trials_per_task": 1,
+  "measurement": "first model reply only; no tools executed",
+  "results": [
+    {
+      "case": "A",
+      "task": "帮我审查代码中的 Bug 和安全问题。",
+      "expected_skill": "code-review",
+      "first_tool": "load_skill",
+      "requested_skill": "code-review",
+      "load_skill_requested": true,
+      "matches_expectation": true
+    },
+    {
+      "case": "B",
+      "task": "帮我列出当前目录的文件。",
+      "expected_skill": null,
+      "first_tool": "bash",
+      "requested_skill": null,
+      "load_skill_requested": false,
+      "matches_expectation": true
+    },
+    {
+      "case": "C",
+      "task": "帮我分析一下项目的代码质量。",
+      "expected_skill": "code-review",
+      "first_tool": "load_skill",
+      "requested_skill": "code-review",
+      "load_skill_requested": true,
+      "matches_expectation": true
+    }
+  ]
+}

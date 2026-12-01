@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import litellm
 
 from repopilot.model import LitellmModel, ModelFormatError
+from repopilot.model_types import ToolCall
 
 
 class CompletionSequence:
@@ -24,7 +25,8 @@ original_completion = litellm.completion
 try:
     completion = CompletionSequence(litellm.InternalServerError("Connection error", "openai", "test"), finish)
     litellm.completion = completion
-    assert model.query([]).summary == "done"
+    reply = model.query([])
+    assert reply == ToolCall("finish", "done", {"summary": "done"}, finish)
     assert completion.calls == 2
 
     completion = CompletionSequence(*(litellm.APIConnectionError("Connection error", "openai", "test") for _ in range(3)))
@@ -36,7 +38,7 @@ try:
     else:
         raise AssertionError("Connection errors must propagate after three attempts")
 
-    completion = CompletionSequence({"content": "plain text"}, finish)
+    completion = CompletionSequence({"content": ""}, finish)
     litellm.completion = completion
     try:
         model.query([])

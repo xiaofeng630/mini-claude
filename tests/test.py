@@ -1,40 +1,28 @@
+from collections import Counter
+from repopilot.memory.rollout import build_rollouts
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
+path = "/Users/liuzizhen/Projects/99bbf75822a04c189c3a0e528017adda.jsonl"
 
-from repopilot.environment import LocalEnvironment
+rollouts = build_rollouts(path)
 
+print("rool::", rollouts)
 
-with TemporaryDirectory() as directory:
-    env = LocalEnvironment(Path(directory))
+for i, rollout in enumerate(rollouts, start=1):
+    print(f"\n========== 任务 {i} ==========")
+    print("任务内容：", rollout.task)
+    print("执行状态：", rollout.status)
+    print("事件数量：", len(rollout.events))
+    print("异常数量：", len(rollout.issues))
+    print("事件类型：", Counter(e.kind for e in rollout.events))
 
-    # 1. 测试 pwd：查看当前目录
-    print("\n========== 测试 pwd ==========")
-    result = env.execute("pwd")
-    assert result.returncode == 0
-    assert Path(result.output.strip()).resolve() == env.cwd.resolve()
-
-    # 2. 测试 ls -l：查看目录内容
-    print("\n========== 测试 ls -l ==========")
-    result = env.execute("ls -l")
-    assert result.returncode == 0
-
-    # 3. 测试 echo：输出字符串
-    print("\n========== 测试 echo ==========")
-    result = env.execute("echo hello")
-    assert result.returncode == 0
-    assert result.output.strip() == "hello"
-
-    # 4. 测试 mkdir：创建文件夹
-    print("\n========== 测试 mkdir ==========")
-    result = env.execute("mkdir test_folder")
-    assert result.returncode == 0
-    assert (env.cwd / "test_folder").is_dir()
-
-    # 再执行一次 ls，看看新文件夹
-    print("\n========== 再次执行 ls ==========")
-    result = env.execute("ls -l")
-    assert result.returncode == 0
-    assert "test_folder" in result.output
-
-    print("\n所有测试通过！")
+    for event in rollout.events:
+        if event.kind in {
+            "compaction",
+            "microcompaction",
+            "context_update",
+        }:
+            print(
+                f"第{event.source_line}行",
+                event.kind,
+                event.provenance,
+            )

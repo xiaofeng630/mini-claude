@@ -1,7 +1,86 @@
+# Python virtual environments
 .venv/
+/venv/
+/env/
+.virtualenv/
+
+# Local credentials and configuration
 .env
-__pycache__/
-.pytest_cache/
-*.egg-info/
+.env.*
+!.env.example
+!.env.sample
+!.env.*.example
+!.env.*.sample
+.envrc
+.secrets/
+.repopilot.json
+!.repopilot.example.json
+/settings.json
+/mcp.json
+/credentials.json
+/.aws/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local sessions, tool results, and memory. Keep project skills under .repopilot/skills.
+/logs/
+/runs/
+/sessions/
+/memory/
+*.log
 *.traj.json
+*.traj.jsonl
+*.session.jsonl
+.repopilot-tool-results/
+/.repopilot/settings.json
+/.repopilot/mcp.json
+/.repopilot/project.json
+/.repopilot/debug/
+/.repopilot/downloads/
+/.repopilot/logs/
+/.repopilot/memory/
+/.repopilot/projects/
+/.repopilot/runs/
+/.repopilot/sessions/
+/.repopilot/tool-results/
+
+# Temporary test artifacts and local experiment output
 /tests/run.json
+/docs/directory-layout-check.json
+*.tmp
+/summary_comparison/
+/summary_comparison*.zip
+/summary_comparison*.tar
+/summary_comparison*.tar.*
+/summary_comparison*.tgz
+
+# Python bytecode and development-tool caches
+__pycache__/
+*.egg-info/
+.pytest_cache/
+*.pyc
+*.pyo
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+
+# Build and coverage outputs (repository root only)
+/build/
+/dist/
+/.coverage
+/.coverage.*
+/htmlcov/
+/coverage.xml
+
+# macOS metadata
+.DS_Store
+__MACOSX/
+
+# Editor temporary files
+*.swp
+*.swo
+*~

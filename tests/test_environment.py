@@ -7,6 +7,7 @@ from repopilot.environment import LocalEnvironment, Observation
 
 with TemporaryDirectory() as directory:
     env = LocalEnvironment(Path(directory))
+    assert env.timeout == 300
 
     print("\n========== 工作目录和正常输出 ==========")
     result = env.execute("pwd")
@@ -14,6 +15,18 @@ with TemporaryDirectory() as directory:
     assert result.returncode == 0
     assert Path(result.output.strip()).resolve() == env.cwd.resolve()
     assert env.execute("echo ready") == Observation("ready\n", 0)
+    assert env.execute("sleep 0.3; echo finished") == Observation("finished\n", 0)
+
+    print("\n========== 后台任务被拒绝 ==========")
+    for command in ("sleep 10 &", "nohup sleep 10", "screen -dmS test sleep 10",
+                    "tmux new-session -d sleep 10", "setsid sleep 10", "echo sleep 10 | at now"):
+        rejected = env.execute(command)
+        assert rejected.returncode == 126 and "foreground" in rejected.output
+    assert env.execute("echo left && echo right").returncode == 0
+    assert env.execute("printf '%s' 'A & B'").output == "A & B"
+    assert env.execute("which screen >/dev/null").returncode == 0
+    assert env.execute("cat > sample.txt <<'EOF'\nA & B\nEOF\n").returncode == 0
+    assert (env.cwd / "sample.txt").read_text() == "A & B\n"
 
     print("\n========== 错误输出和退出码 ==========")
     result = env.execute("echo broken >&2; exit 7")

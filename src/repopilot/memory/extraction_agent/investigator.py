@@ -1,0 +1,554 @@
+"""Budgeted read-only investigation; never writes or submits formal memories."""
+
+import json
+import re
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
+from math import ceil, isfinite
+from time import perf_counter, sleep
+from urllib.parse import quote, quote_plus
+
+from repopilot.context import estimate_tokens
+from repopilot.model_debug import FailedModelRequests
+from repopilot.memory.budget import DEFAULT_CONTEXT_TOKENS, CONTEXT_SAFETY_TOKENS, output_limit
+
+from .decision_parser import DecisionError, parse_decision
+from .investigation_protocol import DECISION_RESPONSE_SCHEMA, DECISION_SCHEMA, INVESTIGATION_PROMPT, TOOL_ARGUMENTS
+from .journal import Journal
+from .models import TrajectoryError
+from .retrieval import MAX_RESPONSE_BYTES, TrajectoryTools, encode_response
+from .user_sources import UserSources
+
+
+MAX_REPORT_REPAIRS = 2
+
+
+@dataclass(frozen=True)
+class InvestigationConfig:
+    max_rounds: int = 12
+    max_tool_calls: int = 12
+    max_total_tokens: int = 256000
+    max_context_tokens: int = DEFAULT_CONTEXT_TOKENS
+    max_output_tokens: int = 4096
+    max_tool_response_bytes: int = 32768
+    timeout_seconds: float = 60
+    response_mode: str = "json_schema"
+    max_request_retries: int = 1
+    max_decision_repairs: int = 1
+
+    def __post_init__(self):
+        for name, maximum in (("max_rounds", 100), ("max_tool_calls", 1000), ("max_total_tokens", 10**7),
+                              ("max_context_tokens", 10**6), ("max_output_tokens", 8192),
+                              ("max_tool_response_bytes", MAX_RESPONSE_BYTES)):
+            value = getattr(self, name)
+            if type(value) is not int or not (0 if name == "max_tool_calls" else 1) <= value <= maximum:
+                raise ValueError(f"Invalid {name}")
+        if (type(self.timeout_seconds) not in (int, float) or not isfinite(self.timeout_seconds)
+                or not 0 < self.timeout_seconds <= 600):
+            raise ValueError("Invalid timeout_seconds")
+        if self.response_mode not in ("json_schema", "json_object"):
+            raise ValueError("Invalid response_mode")
+        for name in ("max_request_retries", "max_decision_repairs"):
+            if type(getattr(self, name)) is not int or not 0 <= getattr(self, name) <= 1:
+                raise ValueError(f"Invalid {name}")
+        if self.max_tool_response_bytes < 256:
+            raise ValueError("max_tool_response_bytes must leave room for a bounded error response")
+
+    def for_context_window(self, window):
+        context = min(self.max_context_tokens, window)
+        return replace(self, max_context_tokens=context, max_output_tokens=output_limit(self.max_output_tokens, context))
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _error_attr(value, name):
+    """Exception metadata is optional; never repr requests, responses or headers."""
+    try:
+        return getattr(value, name, None)
+    except Exception:
+        return None
+
+
+def _error_description(error, model, messages):
+    # SDK str(error) can append request kwargs, headers and full prompts. Prefer
+    # only a structured provider message, then the plain message/first argument.
+    body = _error_attr(error, "body")
+    nested = body.get("error", body) if isinstance(body, dict) else None
+    text = nested.get("message") if isinstance(nested, dict) else None
+    if not isinstance(text, str):
+        text = _error_attr(error, "message")
+    if not isinstance(text, str):
+        args = _error_attr(error, "args")
+        text = args[0] if isinstance(args, tuple) and args and isinstance(args[0], str) else ""
+    if len(text) > 8192:
+        first = text.partition("\n")[0]
+        text = first if len(first) <= 512 else "Provider error text exceeded the diagnostic limit; details omitted."
+
+    sensitive = [message.get("content") for message in messages]
+    sensitive.append(_error_attr(model, "api_key"))
+    # Match plaintext, Python/JSON-escaped and URL-encoded representations before
+    # clipping; clipping first could expose a credential prefix or prompt suffix.
+    variants = set()
+    for value in sensitive:
+        if isinstance(value, str) and value:
+            variants.update((value, repr(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1],
+                             json.dumps(value, ensure_ascii=True)[1:-1]))
+            for encoded in (quote(value, safe="", errors="replace"), quote_plus(value, errors="replace")):
+                variants.add(encoded)
+                variants.add(re.sub(r"%[0-9A-F]{2}", lambda match: match[0].lower(), encoded))
+    for value in sorted(variants, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    text = text.replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n").replace("\\r", "\r")
+    # Drop the rest of any request/auth dump, even if it contains unfamiliar or
+    # short credentials. Do not inspect the actual request/header attributes.
+    marker = re.search(
+        r"(?i)\b(?:authorization|proxy[-_]authorization|api[ _-]?key|x-api-key|"
+        r"(?:access|refresh)[_-]?token|client[_-]?secret|password|secret)\b|"
+        r"[\"']?\b(?:messages|prompt|headers|request_headers|request_body|payload|kwargs|input|token)\b[\"']?\s*(?::|=|%3[aAdD])|"
+        r"[\"']?\b(?:request|body)\b[\"']?\s*[:=]\s*[\[{]|"
+        r"[\"']?\brole\b[\"']?\s*:\s*[\"'](?:system|user|assistant)[\"']", text)
+    if marker:
+        text = text[:marker.start()] + "[REDACTED]"
+    text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/%=-]+", "[REDACTED]", text)
+    text = re.sub(r"(?i)https?://[^\s\"'<>]+", "[URL REDACTED]", text)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"[A-Za-z0-9_./+%=-]{24,}", "[REDACTED]", text)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+    text = " ".join(text.split())
+    if not text or text == "[REDACTED]":
+        text = "Provider error details were unavailable or redacted."
+    encoded = text.encode("utf-8", errors="replace")
+    return encoded[:509].decode("utf-8", errors="ignore") + "…" if len(encoded) > 512 else encoded.decode("utf-8")
+
+
+def _request_error(error, model, messages, request_round, elapsed):
+    chain, seen = [], set()
+    current = error
+    while isinstance(current, BaseException) and id(current) not in seen and len(chain) < 5:
+        chain.append(current)
+        seen.add(id(current))
+        current = _error_attr(current, "__cause__") or _error_attr(current, "__context__")
+    status = None
+    for item in chain:
+        for candidate in (_error_attr(item, "status_code"), _error_attr(_error_attr(item, "response"), "status_code")):
+            if isinstance(candidate, str) and re.fullmatch(r"[1-5][0-9]{2}", candidate):
+                candidate = int(candidate)
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and 100 <= candidate <= 599:
+                status = int(candidate)
+                break
+        if status is not None:
+            break
+    timed_out = status in (408, 504) or any(
+        isinstance(item, TimeoutError) or any(base.__name__.lower().endswith(("timeout", "timeouterror"))
+                                              for base in type(item).__mro__) for item in chain)
+    name = type(error).__name__
+    return {"exception_type": name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", name) else "Exception",
+            "http_status": status, "round": request_round, "elapsed_seconds": round(max(0.0, elapsed), 3),
+            "is_timeout": timed_out, "description": _error_description(error, model, messages)}
+
+
+class MemoryInvestigationAgent:
+    """One structured LLM decision per round using existing query_json().
+
+    The model may call only the five scoped retrieval methods, or return a report.
+    Tools run locally; only bounded observations enter the investigator's context.
+    """
+
+    def __init__(self, model, config: InvestigationConfig | None = None, *, debug_home=None):
+        config = config or InvestigationConfig()
+        self.model, self.config = model, config.for_context_window(config.max_context_tokens)
+        self.debug_home = debug_home
+
+    def run(self, session_jsonl, task, *, trusted_user_event_ids=()):
+        return _Investigation(self.model, self.config, session_jsonl, task, trusted_user_event_ids,
+                              debug_home=self.debug_home).run()
+
+    def preview(self, session_jsonl, task, *, trusted_user_event_ids=()):
+        """Prepare only the bounded initial view, without a model request."""
+        return _Investigation(self.model, self.config, session_jsonl, task, trusted_user_event_ids,
+                              debug_home=self.debug_home).initial
+
+
+class _Investigation:
+    def __init__(self, model, config, path, task, trusted, *, debug_home=None):
+        if not isinstance(trusted, (tuple, list)) or any(not isinstance(item, str) for item in trusted):
+            raise ValueError("trusted_user_event_ids must be scoped user IDs")
+        journal = Journal(path)
+        boundary = journal.boundary(task)
+        self.tools = TrajectoryTools.from_journal(journal, boundary)
+        self.sources = UserSources(journal, self.tools, boundary, trusted)
+        self.model, self.config = model, config
+        self.scope = {key: value for key, value in self.tools.overview().items()
+                      if key in ("session_id", "task_id", "snapshot_id")}
+        self.debug = FailedModelRequests("memory_extraction_agent", model, scope=self.scope, home=debug_home)
+        self.events, self.evidence, self.user_texts = set(), {}, {}
+        self.rounds = self.tool_calls = self.charged = self.reported = self.missing_usage = 0
+        self.correction, self.last_reported_call_tokens = 1.0, 0
+        self.trace, self.questions = [], []
+        self.request_errors, self.decision_errors = [], []
+        self.request_retries = self.decision_repairs = self.format_normalizations = 0
+        self.report_repairs = 0
+        self.report_repair_active = False
+        self.report_validation_failures = []
+        self.last_report_validation = None
+        self.retry_pending = self.repair_pending = False
+        self.pending_failure = None
+        self.report = {"summary": "Investigation did not produce a final report.",
+                       "potential_memories": [], "open_questions": []}
+        requests = []
+        for event_id, source in self.sources.sources.items():
+            if source["preference_eligible"]:
+                # Initial context is deliberately small; follow-up user reads
+                # can retrieve the remainder, with the same provenance gate.
+                item = self.sources.annotate(self.tools.read_user_message(event_id, length=512))
+                self._observe(item)
+                requests.append(item)
+                if len(requests) == 3:
+                    break
+        if not requests:
+            self.questions.append("No original human request has confirmed provenance; user preferences remain unconfirmed.")
+        overview = self.tools.overview()
+        states = [record for record in journal.records if boundary.start_line <= record.line <= boundary.end_line
+                  and record.data.get("type") == "state"]
+        if states and isinstance(states[-1].data.get("status"), str):
+            overview["task_status"] = states[-1].data["status"][:32]
+        self.initial = {"overview": overview, "confirmed_user_requests": requests,
+                        "user_source_counts": {kind: sum(item["source_class"] == kind for item in self.sources.sources.values())
+                                               for kind in ("initial_task_request", "caller_attested_user", "unconfirmed",
+                                                            "excluded_application_message")},
+                        "budgets": {**asdict(config), "context_safety_tokens": CONTEXT_SAFETY_TOKENS},
+                        "source_uncertainties": self.questions.copy()}
+        # Some compatible endpoints accept response_format but do not enforce it.
+        # Both modes need the complete contract in context, not just on the wire.
+        prompt = INVESTIGATION_PROMPT + "\nDecision JSON Schema:\n" + _json(DECISION_SCHEMA)
+        self.messages = [{"role": "system", "content": prompt},
+                         {"role": "user", "content": _json(self.initial)}]
+
+    def _input_tokens(self, messages):
+        schema_tokens = estimate_tokens([DECISION_RESPONSE_SCHEMA]) if self.config.response_mode == "json_schema" else 0
+        return ceil((estimate_tokens(messages) + schema_tokens + 128) * self.correction)
+
+    def _refresh_budget(self):
+        # Replace one host-owned view instead of accumulating notices in context.
+        # Counts include the upcoming request. Token charging still happens only
+        # in _account, using the final request including this notice.
+        remaining = {
+            "request_round": self.rounds + 1,
+            "rounds_remaining": self.config.max_rounds - self.rounds,
+            "tool_calls_remaining": self.config.max_tool_calls - self.tool_calls,
+            "total_tokens_remaining": self.config.max_total_tokens - self.charged,
+            "finish_soon": False,
+        }
+        remaining["finish_soon"] = remaining["rounds_remaining"] <= 2 or remaining["tool_calls_remaining"] <= 1
+        self.messages[1]["content"] = _json({**self.initial, "remaining_budget": remaining})
+        input_tokens = self._input_tokens(self.messages)
+        # Warn before there is too little room for another decision plus report.
+        if (remaining["total_tokens_remaining"] <= 2 * (input_tokens + self.config.max_output_tokens)
+                or self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens <= self.config.max_output_tokens):
+            remaining["finish_soon"] = True
+            self.messages[1]["content"] = _json({**self.initial, "remaining_budget": remaining})
+        return self._input_tokens(self.messages)
+
+    def _observe(self, result):
+        # Only observations actually admitted into the model context count.
+        if "items" in result:
+            for item in result["items"]:
+                self._observe(item)
+            return
+        if "matches" in result:
+            for item in result["matches"]:
+                self._observe(item)
+            return
+        event_id = result.get("event_id")
+        if not isinstance(event_id, str):
+            return
+        self.events.add(event_id)
+        if result.get("evidence_id"):
+            has_text = "text" in result or "content" in result or "snippet" in result
+            self.evidence[result["evidence_id"]] = {
+                "event_id": event_id, "read": has_text,
+                "partial": "snippet" in result or result.get("truncated", False)
+                           or result.get("start", 0) != 0
+                           or result.get("eof") is False or result.get("complete") is False,
+            }
+        for identifier in [result.get("input_evidence_id"), *result.get("output_evidence_ids", [])]:
+            if identifier:
+                self.evidence.setdefault(identifier, {"event_id": event_id, "read": False, "partial": True})
+        if result.get("preference_eligible"):
+            text = result.get("text", result.get("content"))
+            if isinstance(text, str):
+                self.user_texts.setdefault(event_id, []).append(text)
+
+    def _dispatch(self, action, arguments):
+        if action not in TOOL_ARGUMENTS:
+            raise TrajectoryError("Tool is not read-only or registered")
+        if action in ("read_event", "read_user_message"):
+            event_id = arguments["event_id"]
+            source = self.sources.sources.get(event_id)
+            if source and source["source_class"] == "excluded_application_message":
+                return {"error": "excluded_application_message", "preference_eligible": False}
+        result = getattr(self.tools, action)(**arguments)
+        if action == "get_user_messages":
+            result["items"] = [self.sources.annotate(item) for item in result["items"]]
+        elif action == "read_user_message" or (action == "read_event" and arguments["part"] == "user"):
+            result = self.sources.annotate(result)
+        encoded = encode_response(result)
+        if len(encoded.encode()) > self.config.max_tool_response_bytes:
+            return {"error": "tool_response_too_large", "retry": "Use smaller limit or length; evidence was not returned."}
+        return result
+
+    def _account(self, usage, reservation, input_tokens):
+        def read(name):
+            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+            return value if type(value) is int and value >= 0 else None
+        total, prompt, completion = (read(name) for name in ("total_tokens", "prompt_tokens", "completion_tokens"))
+        known = max([value for value in (total, prompt, completion,
+                                        prompt + completion if prompt is not None and completion is not None else None)
+                     if value is not None], default=0)
+        self.reported += known
+        self.last_reported_call_tokens = known
+        if prompt is not None and input_tokens > 0:
+            self.correction *= max(1.0, prompt / input_tokens)
+        if total is None and (prompt is None or completion is None):
+            self.missing_usage += 1
+        self.charged += max(reservation, known)
+
+    def _validate_report(self, report):
+        """Validate citations without repairing them or echoing submitted values.
+
+        Array indices refer to the submitted report. Only fixed field/reason names
+        enter feedback and pipeline diagnostics; even an ID may contain a secret.
+        The caller supplies a schema-validated report, so all arrays are bounded.
+        """
+        accepted, errors, rejected = [], [], 0
+        for candidate_index, item in enumerate(report["potential_memories"]):
+            issues = []
+
+            def reject(field, reason, indices=None):
+                issue = {"candidate_index": candidate_index, "field": field, "reason": reason}
+                if indices is not None:
+                    issue["indices"] = indices
+                issues.append(issue)
+
+            ids, evidence_ids = item["event_ids"], item["evidence_ids"]
+            if not ids:
+                reject("event_ids", "missing_event_ids")
+            unknown = [index for index, identifier in enumerate(ids) if identifier not in self.events]
+            if unknown:
+                reject("event_ids", "event_not_observed", unknown)
+            unknown = [index for index, identifier in enumerate(evidence_ids) if identifier not in self.evidence]
+            if unknown:
+                reject("evidence_ids", "evidence_not_observed", unknown)
+            mismatched = [index for index, identifier in enumerate(evidence_ids)
+                          if identifier in self.evidence and self.evidence[identifier]["event_id"] not in ids]
+            if mismatched:
+                reject("evidence_ids", "evidence_event_mismatch", mismatched)
+            if item["kind"] == "user_preference":
+                quote = item["user_quote"]
+                eligible = [identifier for identifier in ids if self.sources.sources.get(identifier, {}).get("preference_eligible")]
+                ineligible = [index for index, identifier in enumerate(ids) if identifier not in eligible]
+                if ineligible:
+                    # Match the converter: every preference event must be an
+                    # eligible user source, including any extra tool citations.
+                    reject("event_ids", "user_source_not_eligible", ineligible)
+                if not evidence_ids:
+                    reject("evidence_ids", "missing_user_evidence")
+                if not quote.strip():
+                    reject("user_quote", "empty_user_quote")
+                elif eligible:
+                    quoted = [identifier for identifier in eligible
+                              if any(quote in text for text in self.user_texts.get(identifier, []))]
+                    if not quoted:
+                        reject("user_quote", "user_quote_not_observed")
+                    elif evidence_ids and not any(
+                            self.evidence.get(identifier, {}).get("event_id") in quoted
+                            and self.evidence[identifier]["read"] for identifier in evidence_ids):
+                        reject("evidence_ids", "user_evidence_not_read")
+            if issues:
+                rejected += 1
+                errors.extend(issues)
+                continue
+            evidence = [self.evidence[identifier] for identifier in evidence_ids]
+            verification = ("reference_only" if not evidence or not all(item["read"] for item in evidence)
+                            else "partial_evidence" if any(item["partial"] for item in evidence) else "evidence_read")
+            accepted.append({**item, "verification": verification})
+        self.report = {**report, "potential_memories": accepted}
+        return {"valid": not errors, "rejected_candidate_count": rejected, "errors": errors}
+
+    def _result(self, status, reason):
+        questions = list(dict.fromkeys([*self.report["open_questions"], *self.questions]))[:16]
+        if status != "complete":
+            questions.append(f"Investigation incomplete: {reason}; remaining trajectory may not have been reviewed.")
+        result = {**self.scope, "status": status, "stop_reason": reason,
+                "task_overview": self.initial["overview"],
+                "report": {**self.report, "open_questions": questions},
+                "usage": {"rounds": self.rounds, "tool_calls": self.tool_calls, "budget_charged_tokens": self.charged,
+                          "reported_tokens": self.reported, "usage_missing_calls": self.missing_usage,
+                          "accounting": "max(estimated input + reserved output, reported usage) per call"},
+                "evidence_coverage": {"observed_event_ids": sorted(self.events)[:50], "observed_event_count": len(self.events),
+                                      "event_ids_truncated": len(self.events) > 50,
+                                      "read_evidence_ids": sorted(key for key, value in self.evidence.items() if value["read"])[:50],
+                                      "read_evidence_count": sum(item["read"] for item in self.evidence.values())},
+                "tool_trace": self.trace}
+        if self.debug.paths:
+            result["debug_snapshot_paths"] = self.debug.paths.copy()
+        if self.request_errors:
+            result["request_errors"] = self.request_errors
+        if self.decision_errors:
+            result["decision_errors"] = self.decision_errors
+        if self.pending_failure:
+            phase, diagnostic = self.pending_failure
+            result["failure_stage"] = phase
+            result["request_error" if phase == "model_request" else "decision_error"] = diagnostic
+        if self.last_report_validation is not None:
+            result["report_validation"] = {
+                "status": "passed" if self.last_report_validation["valid"] else "failed",
+                "failures": self.report_validation_failures,
+                "rejected_candidate_count": sum(item["rejected_candidate_count"] for item in self.report_validation_failures),
+                "repairs": self.report_repairs, "final_status": status, "stop_reason": reason,
+            }
+            if not self.last_report_validation["valid"] and "failure_stage" not in result:
+                result["failure_stage"] = "report_evidence_validation"
+        if self.request_retries or self.decision_repairs or self.format_normalizations or self.report_repairs:
+            result["recovery"] = {"request_retries": self.request_retries, "decision_repairs": self.decision_repairs,
+                                  "format_normalizations": self.format_normalizations, "report_repairs": self.report_repairs}
+        return result
+
+    def run(self):
+        for _ in range(self.config.max_rounds):
+            if self.report_repair_active and self.report_repairs >= MAX_REPORT_REPAIRS:
+                return self._result("incomplete", "report_evidence_validation_failed")
+            if self.tool_calls >= self.config.max_tool_calls:
+                return self._result("incomplete", "tool_call_budget_exhausted")
+            input_tokens = self._refresh_budget()
+            if input_tokens + min(128, self.config.max_output_tokens) + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
+                return self._result("incomplete", "context_budget_exhausted")
+            output_tokens = min(self.config.max_output_tokens, self.config.max_total_tokens - self.charged - input_tokens,
+                                self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens)
+            if output_tokens < min(128, self.config.max_output_tokens):
+                return self._result("incomplete", "total_token_budget_exhausted")
+            self.rounds += 1
+            # All requests while repairing evidence (including request/format
+            # retries) share the two-request cap and the original budgets.
+            self.report_repairs += int(self.report_repair_active)
+            self.request_retries += int(self.retry_pending)
+            self.decision_repairs += int(self.repair_pending)
+            self.retry_pending = self.repair_pending = False
+            reservation = input_tokens + output_tokens
+            request_started = perf_counter()
+            try:
+                with self.debug.request(round=self.rounds, attempt=self.rounds) as captured:
+                    reply = self.model.query_json(deepcopy(self.messages), deepcopy(DECISION_RESPONSE_SCHEMA),
+                        max_output_tokens=output_tokens, timeout_seconds=self.config.timeout_seconds,
+                        response_mode=self.config.response_mode)
+            except KeyboardInterrupt:
+                self._account(None, reservation, input_tokens)
+                return self._result("incomplete", "interrupted")
+            except Exception as error:
+                self._account(getattr(error, "usage", None), reservation, input_tokens)
+                diagnostic = _request_error(error, self.model, self.messages,
+                                            self.rounds, perf_counter() - request_started)
+                self.request_errors.append(diagnostic)
+                self.pending_failure = ("model_request", diagnostic)
+                # One host-owned retry in total, only for transient server statuses.
+                # Every attempt consumes a round and its full token reservation.
+                if (diagnostic["http_status"] in (500, 502, 503, 504)
+                        and self.request_retries < self.config.max_request_retries
+                        and (not self.report_repair_active or self.report_repairs < MAX_REPORT_REPAIRS)
+                        and self.rounds < self.config.max_rounds):
+                    self.retry_pending = True
+                    try:
+                        sleep(0.25)
+                    except KeyboardInterrupt:
+                        return self._result("incomplete", "interrupted")
+                    continue
+                return self._result("error", "model_request_failed")
+            self._account(getattr(reply, "usage", None), reservation, input_tokens)
+            self.pending_failure = None
+            if self.charged >= self.config.max_total_tokens:
+                return self._result("incomplete", "total_token_budget_exhausted")
+            if self.last_reported_call_tokens + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
+                return self._result("incomplete", "context_budget_exhausted")
+            try:
+                decision, content, fenced = parse_decision(reply)
+                if self.report_repair_active and decision["action"] not in ("report", "report_incomplete"):
+                    raise DecisionError("response_validation", "report_required_after_evidence_failure")
+            except DecisionError as error:
+                captured.fail(error.details["phase"], error=error, code="invalid_model_decision", details=error.details)
+                diagnostic = {**error.details, "round": self.rounds, "response_mode": self.config.response_mode}
+                self.decision_errors.append(diagnostic)
+                self.pending_failure = (diagnostic["phase"], diagnostic)
+                if diagnostic["reason"] == "output_truncated":
+                    return self._result("incomplete", "model_output_truncated")
+                # Never repair by filling arguments or accepting a malformed report.
+                # Ask for a fresh decision once, without replaying unvalidated text.
+                if (diagnostic["phase"] in ("json_parse", "schema_validation")
+                        or diagnostic["reason"] == "empty_content") and self.decision_repairs < self.config.max_decision_repairs and (
+                        not self.report_repair_active or self.report_repairs < MAX_REPORT_REPAIRS):
+                    if self.rounds >= self.config.max_rounds:
+                        return self._result("incomplete", "round_budget_exhausted")
+                    self.repair_pending = True
+                    self.messages.append({"role": "user", "content": _json({
+                        "decision_format_feedback": diagnostic,
+                        "instruction": "The previous response was rejected; no tool ran and no report was accepted. "
+                                       "Generate one fresh decision matching the full Decision JSON Schema, with the "
+                                       "top-level decision wrapper and every required field. Do not invent evidence. "
+                                       "Use report_incomplete if essential facts are unavailable."})})
+                    continue
+                return self._result("error", "invalid_model_decision")
+            self.pending_failure = None
+            self.format_normalizations += int(fenced)
+            action = decision["action"]
+            if action in ("report", "report_incomplete"):
+                validation = self._validate_report(decision["report"])
+                self.last_report_validation = validation
+                if not validation["valid"]:
+                    captured.fail("report_evidence_validation", code="report_evidence_validation_failed", details=validation)
+                    diagnostic = {"round": self.rounds, **validation}
+                    self.report_validation_failures.append(diagnostic)
+                    if self.report_repairs >= MAX_REPORT_REPAIRS:
+                        return self._result("incomplete", "report_evidence_validation_failed")
+                    if self.rounds >= self.config.max_rounds:
+                        return self._result("incomplete", "round_budget_exhausted")
+                    self.report_repair_active = True
+                    # Do not replay unvalidated reports, quotes or ID values.
+                    # Regenerate from the observations already in context.
+                    self.messages.append({"role": "user", "content": _json({
+                        "report_validation_feedback": diagnostic,
+                        "report_repairs_remaining": MAX_REPORT_REPAIRS - self.report_repairs,
+                        "instruction": "The report failed evidence validation; no memory was written. "
+                                       "Generate a fresh report or report_incomplete decision, using only observed "
+                                       "top-level event IDs and evidence IDs with their original associations. "
+                                       "Use exact quotes from eligible user content already provided. "
+                                       "Do not invent, auto-substitute or guess citations. Omit unsupported findings "
+                                       "and explain essential gaps in open_questions. No further tool decisions "
+                                       "are allowed during report repair. Follow the full Decision JSON Schema."})})
+                    continue
+                if action == "report_incomplete":
+                    return self._result("incomplete", "insufficient_evidence")
+                return self._result("complete", "report_submitted")
+            if self.tool_calls >= self.config.max_tool_calls:
+                return self._result("incomplete", "tool_call_budget_exhausted")
+            self.tool_calls += 1
+            try:
+                observation = self._dispatch(action, decision["arguments"])
+            except KeyboardInterrupt:
+                return self._result("incomplete", "interrupted")
+            except Exception:
+                observation = {"error": "tool_request_failed", "detail": "Check scoped ID, range, cursor, provenance and evidence integrity."}
+            self.trace.append({"round": self.rounds, "tool": action,
+                               "status": "error" if "error" in observation else "ok",
+                               "result_bytes": len(_json(observation).encode())})
+            if "error" in observation:
+                self.questions.append("A tool request failed or was excluded; review the tool trace for remaining evidence gaps.")
+            updated = [*self.messages, {"role": "assistant", "content": content},
+                       {"role": "user", "content": _json({"tool_observation": action, "result": observation})}]
+            if self._input_tokens(updated) + min(128, self.config.max_output_tokens) + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
+                return self._result("incomplete", "context_budget_exhausted")
+            self.messages = updated
+            self._observe(observation)
+        return self._result("incomplete", "tool_call_budget_exhausted" if self.tool_calls >= self.config.max_tool_calls
+                            else "round_budget_exhausted")
