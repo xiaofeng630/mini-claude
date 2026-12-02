@@ -10,11 +10,13 @@ from urllib.parse import quote, quote_plus
 
 from repopilot.context import estimate_tokens
 from repopilot.model import reasoning_for
-from repopilot.model_debug import FailedModelRequests
+from repopilot.model_debug import FailedModelRequests, _redacted
 from repopilot.memory.budget import DEFAULT_CONTEXT_TOKENS, CONTEXT_SAFETY_TOKENS, output_limit
 
 from .decision_parser import DecisionError, parse_decision
-from .investigation_protocol import DECISION_RESPONSE_SCHEMA, DECISION_SCHEMA, INVESTIGATION_PROMPT, TOOL_ARGUMENTS
+from .investigation_protocol import (
+    DECISION_RESPONSE_SCHEMA, DECISION_SCHEMA, INVESTIGATION_PROMPT, REPORT_RESPONSE_SCHEMA, TOOL_ARGUMENTS,
+)
 from .journal import Journal
 from .models import TrajectoryError
 from .read_coverage import ReadCoverage
@@ -188,7 +190,13 @@ class _Investigation:
         self.tools = TrajectoryTools.from_journal(journal, boundary)
         self.sources = UserSources(journal, self.tools, boundary, trusted)
         self.model, self.config = model, config
-        self.reasoning_reserve = reasoning_for(model).reserved_tokens
+        self.reasoning = reasoning_for(model)
+        self.reasoning_reserve = self.reasoning.reserved_tokens
+        self.audit = []
+        self.report_checkpoint = None
+        self.pending_observation = None
+        self.final_report = None
+        self.finish_reason_override = None
         self.scope = {key: value for key, value in self.tools.overview().items()
                       if key in ("session_id", "task_id", "snapshot_id")}
         self.debug = FailedModelRequests("memory_extraction_agent", model, scope=self.scope, home=debug_home)
@@ -237,31 +245,84 @@ class _Investigation:
         self.messages = [{"role": "system", "content": prompt},
                          {"role": "user", "content": _json(self.initial)}]
 
-    def _input_tokens(self, messages):
-        schema_tokens = estimate_tokens([DECISION_RESPONSE_SCHEMA]) if self.config.response_mode == "json_schema" else 0
+    def _input_tokens(self, messages, schema=DECISION_RESPONSE_SCHEMA):
+        schema_tokens = estimate_tokens([schema]) if self.config.response_mode == "json_schema" else 0
         return ceil((estimate_tokens(messages) + schema_tokens + 128) * self.correction)
 
-    def _refresh_budget(self):
-        # Replace one host-owned view instead of accumulating notices in context.
-        # Counts include the upcoming request. Token charging still happens only
-        # in _account, using the final request including this notice.
-        remaining = {
+    def _budget_message(self, **extra):
+        return {"role": "user", "content": _json({**self.initial, "remaining_budget": {
             "request_round": self.rounds + 1,
             "rounds_remaining": self.config.max_rounds - self.rounds,
             "tool_calls_remaining": self.config.max_tool_calls - self.tool_calls,
             "total_tokens_remaining": self.config.max_total_tokens - self.charged,
-            "finish_soon": False,
+            **extra,
+        }})}
+
+    def _request_plan(self, messages, schema, *, held_tokens=0):
+        input_tokens = self._input_tokens(messages, schema)
+        context_room = self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens - self.reasoning_reserve
+        balance = self.config.max_total_tokens - self.charged
+        total_room = balance - held_tokens - input_tokens - self.reasoning_reserve
+        min_output = min(128, self.config.max_output_tokens)
+        output_tokens = max(0, min(self.config.max_output_tokens, total_room, context_room))
+        denial = None
+        if context_room < min_output:
+            denial = "context_budget_exhausted"
+        elif total_room < min_output:
+            denial = "total_token_budget_exhausted"
+        return {
+            "estimated_input_tokens": input_tokens, "input_correction": self.correction,
+            "reserved_output_tokens": output_tokens, "reserved_reasoning_tokens": self.reasoning_reserve,
+            "reservation_tokens": input_tokens + output_tokens + self.reasoning_reserve,
+            "report_reserve_tokens": held_tokens, "balance_before": balance,
+            "admission_failure": denial,
         }
-        remaining["finish_soon"] = remaining["rounds_remaining"] <= 2 or remaining["tool_calls_remaining"] <= 1
-        self.messages[1]["content"] = _json({**self.initial, "remaining_budget": remaining})
-        input_tokens = self._input_tokens(self.messages)
-        # Warn before there is too little room for another decision plus report.
-        output_reserve = self.config.max_output_tokens + self.reasoning_reserve
-        if (remaining["total_tokens_remaining"] <= 2 * (input_tokens + output_reserve)
-                or self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens <= output_reserve):
-            remaining["finish_soon"] = True
-            self.messages[1]["content"] = _json({**self.initial, "remaining_budget": remaining})
-        return self._input_tokens(self.messages)
+
+    def _report_plan(self, history, reason):
+        messages = [history[0], self._budget_message(finish_soon=True, report_only=True,
+            stop_reason=reason, instruction="Submit report_incomplete using the supplied evidence. "
+            "No tools are available. State unresolved evidence gaps and omit unsupported findings."),
+            *history[2:]]
+        return messages, self._request_plan(messages, REPORT_RESPONSE_SCHEMA)
+
+    def _prepare_request(self):
+        # Use the longest available stop reason when pricing the future report.
+        # It keeps the reservation valid when only the reason in the prompt changes.
+        _, reserve = self._report_plan(self.messages, "total_token_budget_exhausted")
+        held = reserve["reservation_tokens"]
+        balance = self.config.max_total_tokens - self.charged
+        finish_soon = (self.rounds + 2 >= self.config.max_rounds
+                       or self.tool_calls + 1 >= self.config.max_tool_calls
+                       or balance <= 2 * held)
+        self.messages[1] = self._budget_message(finish_soon=finish_soon)
+        investigation = self._request_plan(self.messages, DECISION_RESPONSE_SCHEMA, held_tokens=held)
+        reason = reserve["admission_failure"] or investigation["admission_failure"]
+        if self.tool_calls >= self.config.max_tool_calls:
+            reason = "tool_call_budget_exhausted"
+        elif self.rounds + 1 >= self.config.max_rounds:
+            reason = "round_budget_exhausted"
+        if self.finish_reason_override:
+            reason = self.finish_reason_override
+        if reason is None:
+            self.report_checkpoint = self.messages.copy()
+            return self.messages, DECISION_RESPONSE_SCHEMA, investigation, None
+
+        # An observation or feedback can grow faster than the previous reservation.
+        # Fall back to the last priced history, then the bounded initial view.
+        histories = [("current", self.messages)]
+        if self.report_checkpoint is not None:
+            histories.append(("checkpoint", self.report_checkpoint))
+        histories.append(("initial", self.messages[:2]))
+        for scope, history in histories:
+            messages, plan = self._report_plan(history, reason)
+            if plan["admission_failure"] is None:
+                break
+        self.final_report = {"trigger": reason, "status": "pending", "input_scope": scope}
+        if scope != "current":
+            self.questions.append("The final report received a reduced investigation history.")
+        plan.update(final_report_trigger=reason, investigation_admission_failure=investigation["admission_failure"],
+                    input_scope=scope)
+        return messages, REPORT_RESPONSE_SCHEMA, plan, reason
 
     def _observe(self, result):
         # Only observations actually admitted into the model context count.
@@ -307,21 +368,61 @@ class _Investigation:
             return {"error": "tool_response_too_large", "retry": "Use smaller limit or length; evidence was not returned."}
         return result
 
-    def _account(self, usage, reservation, input_tokens):
-        def read(name):
-            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
-            return value if type(value) is int and value >= 0 else None
-        total, prompt, completion = (read(name) for name in ("total_tokens", "prompt_tokens", "completion_tokens"))
-        known = max([value for value in (total, prompt, completion,
-                                        prompt + completion if prompt is not None and completion is not None else None)
-                     if value is not None], default=0)
+    def _account(self, audit, usage, reasoning_tokens=None):
+        def field(name):
+            return usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+
+        raw = {name: field(name) for name in ("total_tokens", "prompt_tokens", "completion_tokens")}
+        raw["reasoning_tokens"] = reasoning_tokens
+        counts = {name: value if type(value) is int and value >= 0 else None for name, value in raw.items()}
+        total, prompt, completion, reasoning = counts.values()
+        components = prompt + completion if prompt is not None and completion is not None else None
+        known = max(value for value in (total, prompt, completion, components, 0) if value is not None)
+        invalid = [name for name, value in raw.items() if value is not None and counts[name] is None]
+        inconsistent = (invalid or total == 0
+                        or (total is not None and components is not None and total != components)
+                        or (reasoning is not None and completion is not None and reasoning > completion)
+                        or (total is not None and any(value is not None and value > total
+                                                     for value in (prompt, completion, reasoning))))
+        if inconsistent:
+            basis = "inconsistent_usage"
+        elif total is not None and components is not None:
+            basis = "actual_usage"
+        elif all(value is None for value in counts.values()):
+            basis = "missing_usage"
+        else:
+            basis = "partial_usage"
+        if basis == "actual_usage":
+            charge = total
+        else:
+            # Known counts remain a lower bound. Reasoning is part of completion.
+            charge = max(audit["reservation_tokens"], known, (prompt or 0) + (reasoning or 0))
         self.reported += known
         self.last_reported_call_tokens = known
-        if prompt is not None and input_tokens > 0:
-            self.correction *= max(1.0, prompt / input_tokens)
-        if total is None and (prompt is None or completion is None):
-            self.missing_usage += 1
-        self.charged += max(reservation, known)
+        if not inconsistent and prompt is not None:
+            self.correction *= max(1.0, prompt / audit["estimated_input_tokens"])
+        self.missing_usage += int(total is None and components is None)
+        self.charged += charge
+        audit.update(usage=counts, invalid_usage_fields=invalid, charged_tokens=charge, settlement_basis=basis,
+                     balance_after=self.config.max_total_tokens - self.charged)
+
+    def _tool_audit(self, audit, action, arguments, observation):
+        entries = observation.get("items", observation.get("matches", [observation]))
+        coordinates = [{key: item[key] for key in ("event_id", "evidence_id", "part", "output_index",
+                       "value_pointer", "start", "next_start", "total_chars", "snippet_start", "match_start",
+                       "match_end", "range_is_projection", "eof", "truncated", "complete", "input_evidence_id",
+                       "output_evidence_ids") if key in item}
+                       for item in entries if "event_id" in item]
+        tool = {"round": self.rounds, "tool": action, "arguments": arguments,
+                "status": "error" if "error" in observation else "ok",
+                "result_bytes": len(_json(observation).encode()), "evidence_coordinates": coordinates}
+        if "error" in observation:
+            tool["error"] = observation["error"]
+        if action in BACKCHECK_READS:
+            tool["read_kind"] = "evidence_backcheck" if self.evidence_backcheck else "investigation"
+        audit["tool"] = tool
+        self.trace.append(tool)
+        return tool
 
     def _validate_report(self, report):
         """Validate citations without repairing them or echoing submitted values.
@@ -441,13 +542,20 @@ class _Investigation:
                 "report": {**self.report, "open_questions": questions},
                 "usage": {"rounds": self.rounds, "tool_calls": self.tool_calls, "budget_charged_tokens": self.charged,
                           "reported_tokens": self.reported, "usage_missing_calls": self.missing_usage,
-                          "accounting": "max(estimated input + reserved output, reported usage) per call"},
+                          "accounting": "actual usage when complete and consistent; otherwise conservative reservation"},
                 "evidence_coverage": {"observed_event_ids": sorted(self.events)[:50], "observed_event_count": len(self.events),
                                       "event_ids_truncated": len(self.events) > 50,
                                       "read_evidence_ids": sorted(set(reads[:50]) | (cited & set(reads))),
                                       "read_evidence_count": len(reads),
-                                      "read_ranges": self.read_coverage.for_citations(cited)},
-                "tool_trace": self.trace}
+                                      "read_ranges": self.read_coverage.for_citations(cited)}}
+        secrets = (getattr(self.model, "api_key", None),)
+        result["budget_limits"] = self.initial["budgets"]
+        result["round_audit"] = _redacted(self.audit, secrets)
+        result["tool_trace"] = _redacted(self.trace, secrets)
+        if self.final_report is not None:
+            result["final_report"] = self.final_report
+        if status != "complete":
+            result["partial_report"] = _redacted(result["report"], secrets)
         if self.debug.paths:
             result["debug_snapshot_paths"] = self.debug.paths.copy()
         if self.request_errors:
@@ -478,42 +586,53 @@ class _Investigation:
         for _ in range(self.config.max_rounds):
             if self.report_repair_active and self.report_repairs >= MAX_REPORT_REPAIRS:
                 return self._result("incomplete", "report_evidence_validation_failed")
-            if self.tool_calls >= self.config.max_tool_calls:
-                return self._result("incomplete", "tool_call_budget_exhausted")
-            input_tokens = self._refresh_budget()
-            context_room = self.config.max_context_tokens - CONTEXT_SAFETY_TOKENS - input_tokens - self.reasoning_reserve
-            min_output = min(128, self.config.max_output_tokens)
-            if context_room < min_output:
-                return self._result("incomplete", "context_budget_exhausted")
-            total_room = self.config.max_total_tokens - self.charged - input_tokens - self.reasoning_reserve
-            output_tokens = min(self.config.max_output_tokens, total_room, context_room)
-            if output_tokens < min_output:
-                return self._result("incomplete", "total_token_budget_exhausted")
+            messages, schema, plan, forced = self._prepare_request()
+            audit = {"round": self.rounds + 1, "phase": "final_report" if forced else (
+                "report_repair" if self.report_repair_active else "request_retry" if self.retry_pending else
+                "decision_repair" if self.repair_pending else "evidence_backcheck" if self.evidence_backcheck else
+                "investigate"), "model": getattr(self.model, "model_name", None),
+                "reasoning": asdict(self.reasoning), "response_mode": self.config.response_mode,
+                "input_message_count": len(messages), **plan}
+            self.audit.append(audit)
+            if plan["admission_failure"]:
+                audit.update(balance_after=plan["balance_before"], outcome="admission_denied")
+                self.final_report.update(status="failed", reason=plan["admission_failure"])
+                return self._result("incomplete", forced)
+            output_tokens = plan["reserved_output_tokens"]
             self.rounds += 1
             # All requests while repairing evidence (including request/format
             # retries) share the two-request cap and the original budgets.
-            self.report_repairs += int(self.report_repair_active)
-            self.request_retries += int(self.retry_pending)
-            self.decision_repairs += int(self.repair_pending)
+            if not forced:
+                self.report_repairs += int(self.report_repair_active)
+                self.request_retries += int(self.retry_pending)
+                self.decision_repairs += int(self.repair_pending)
             self.retry_pending = self.repair_pending = False
-            reservation = input_tokens + output_tokens + self.reasoning_reserve
+            if self.pending_observation is not None and plan.get("input_scope", "current") == "current":
+                self._observe(self.pending_observation)
+            self.pending_observation = None
             request_started = perf_counter()
             try:
                 with self.debug.request(round=self.rounds, attempt=self.rounds) as captured:
-                    reply = self.model.query_json(deepcopy(self.messages), deepcopy(DECISION_RESPONSE_SCHEMA),
+                    reply = self.model.query_json(deepcopy(messages), deepcopy(schema),
                         max_output_tokens=output_tokens, timeout_seconds=self.config.timeout_seconds,
                         response_mode=self.config.response_mode)
             except KeyboardInterrupt:
-                self._account(None, reservation, input_tokens)
-                return self._result("incomplete", "interrupted")
+                audit.update(elapsed_seconds=round(perf_counter() - request_started, 6), outcome="interrupted")
+                self._account(audit, None)
+                if forced:
+                    self.final_report.update(status="failed", reason="interrupted")
+                return self._result("incomplete", forced or "interrupted")
             except Exception as error:
-                self._account(getattr(error, "usage", None), reservation, input_tokens)
-                diagnostic = _request_error(error, self.model, self.messages,
-                                            self.rounds, perf_counter() - request_started)
+                elapsed = perf_counter() - request_started
+                audit.update(elapsed_seconds=round(elapsed, 6), outcome="model_request_failed")
+                self._account(audit, getattr(error, "usage", None), getattr(error, "reasoning_tokens", None))
+                diagnostic = _request_error(error, self.model, messages, self.rounds, elapsed)
                 self.request_errors.append(diagnostic)
                 self.pending_failure = ("model_request", diagnostic)
-                # One host-owned retry in total, only for transient server statuses.
-                # Every attempt consumes a round and its full token reservation.
+                if forced:
+                    self.final_report.update(status="failed", reason="model_request_failed")
+                    return self._result("incomplete", forced)
+                # Transient errors may retry through the same admission check.
                 if (diagnostic["http_status"] in (500, 502, 503, 504)
                         and self.request_retries < self.config.max_request_retries
                         and (not self.report_repair_active or self.report_repairs < MAX_REPORT_REPAIRS)
@@ -525,14 +644,31 @@ class _Investigation:
                         return self._result("incomplete", "interrupted")
                     continue
                 return self._result("error", "model_request_failed")
-            self._account(getattr(reply, "usage", None), reservation, input_tokens)
+            finish = getattr(reply, "finish_reason", None)
+            audit.update(elapsed_seconds=round(perf_counter() - request_started, 6),
+                         finish_reason=finish if finish in (None, "stop", "length", "tool_calls", "content_filter") else "other")
+            self._account(audit, getattr(reply, "usage", None), getattr(reply, "reasoning_tokens", None))
             self.pending_failure = None
-            if self.charged >= self.config.max_total_tokens:
-                return self._result("incomplete", "total_token_budget_exhausted")
-            if self.last_reported_call_tokens + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
-                return self._result("incomplete", "context_budget_exhausted")
+            post_limit = None
+            if self.charged > self.config.max_total_tokens or (not forced and self.charged == self.config.max_total_tokens):
+                post_limit = "total_token_budget_exhausted"
+            elif self.last_reported_call_tokens + CONTEXT_SAFETY_TOKENS > self.config.max_context_tokens:
+                post_limit = "context_budget_exhausted"
+            if post_limit:
+                audit["outcome"] = post_limit
+                if forced:
+                    self.final_report.update(status="failed", reason=post_limit)
+                    return self._result("incomplete", forced)
+                if post_limit == "context_budget_exhausted":
+                    self.finish_reason_override = post_limit
+                    continue
+                self.final_report = {"trigger": post_limit, "status": "failed", "reason": post_limit}
+                return self._result("incomplete", post_limit)
             try:
                 decision, content, fenced = parse_decision(reply)
+                audit["decision"] = decision["action"]
+                if forced and decision["action"] not in ("report", "report_incomplete"):
+                    raise DecisionError("response_validation", "report_required_at_budget_limit")
                 if self.report_repair_active and decision["action"] not in ("report", "report_incomplete"):
                     raise DecisionError("response_validation", "report_required_after_evidence_failure")
                 if (self.evidence_backcheck is not None
@@ -543,6 +679,10 @@ class _Investigation:
                 diagnostic = {**error.details, "round": self.rounds, "response_mode": self.config.response_mode}
                 self.decision_errors.append(diagnostic)
                 self.pending_failure = (diagnostic["phase"], diagnostic)
+                audit["outcome"] = diagnostic["reason"]
+                if forced:
+                    self.final_report.update(status="failed", reason=diagnostic["reason"])
+                    return self._result("incomplete", forced)
                 if diagnostic["reason"] == "output_truncated":
                     return self._result("incomplete", "model_output_truncated")
                 # Never repair by filling arguments or accepting a malformed report.
@@ -567,14 +707,25 @@ class _Investigation:
             if action in ("report", "report_incomplete"):
                 validation = self._validate_report(decision["report"])
                 self.last_report_validation = validation
+                audit["outcome"] = "report_validated" if validation["valid"] else "report_validation_failed"
+                audit["report_validation"] = validation
+                if forced:
+                    audit["outcome"] = "partial_report"
+                    if not validation["valid"]:
+                        self.report_validation_failures.append({"round": self.rounds, **validation})
+                        captured.fail("report_evidence_validation", code="report_evidence_validation_failed",
+                                      details=validation)
+                    self.final_report.update(status="generated" if validation["valid"] else "validation_failed")
+                    return self._result("incomplete", forced)
                 # One feedback cycle. Leave room for at least one read and a
                 # fresh report under the unchanged round and tool limits.
                 if (action == "report" and self.evidence_backcheck is None and not self.report_repair_active
-                        and self.rounds + 2 <= self.config.max_rounds
+                        and self.rounds + 2 < self.config.max_rounds
                         and self.tool_calls + 1 < self.config.max_tool_calls):
                     gaps = self._backcheck_gaps(decision["report"], validation)
                     if gaps:
                         self.evidence_backcheck = {"round": self.rounds, "gaps": gaps}
+                        audit["evidence_backcheck"] = self.evidence_backcheck
                         self.messages.append({"role": "user", "content": _json({
                             "evidence_backcheck_feedback": self.evidence_backcheck,
                             "instruction": "Use observed IDs and read_event or read_user_message to fill these gaps, "
@@ -616,20 +767,20 @@ class _Investigation:
             try:
                 observation = self._dispatch(action, decision["arguments"])
             except KeyboardInterrupt:
+                audit["tool"] = {"tool": action, "arguments": decision["arguments"], "status": "interrupted"}
+                audit["outcome"] = "interrupted"
                 return self._result("incomplete", "interrupted")
             except Exception:
                 observation = {"error": "tool_request_failed", "detail": "Check scoped ID, range, cursor, provenance and evidence integrity."}
-            self.trace.append({"round": self.rounds, "tool": action,
-                               "status": "error" if "error" in observation else "ok",
-                               "result_bytes": len(_json(observation).encode())})
+            self._tool_audit(audit, action, decision["arguments"], observation)
+            audit["outcome"] = "tool_dispatched"
             if "error" in observation:
                 self.questions.append("A tool request failed or was excluded; review the tool trace for remaining evidence gaps.")
             updated = [*self.messages, {"role": "assistant", "content": content},
                        {"role": "user", "content": _json({"tool_observation": action, "result": observation})}]
-            if (self._input_tokens(updated) + min_output + CONTEXT_SAFETY_TOKENS
-                    + self.reasoning_reserve > self.config.max_context_tokens):
-                return self._result("incomplete", "context_budget_exhausted")
+            # The next admission check can select a checkpoint if the new
+            # observation crowds out the protected report request.
             self.messages = updated
-            self._observe(observation)
+            self.pending_observation = observation
         return self._result("incomplete", "tool_call_budget_exhausted" if self.tool_calls >= self.config.max_tool_calls
                             else "round_budget_exhausted")

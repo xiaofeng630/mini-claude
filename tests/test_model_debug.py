@@ -55,6 +55,15 @@ def load(path):
     return json.loads(Path(path).read_text())
 
 
+def test_query_json_preserves_reasoning_details(monkeypatch):
+    response = sdk_response('{}')
+    response.usage.completion_tokens_details = {"reasoning_tokens": 13}
+    monkeypatch.setattr(litellm, "completion", Mock(return_value=response))
+    reply = model().query_json([], {})
+    assert reply.reasoning_tokens == 13
+    assert reply.usage.completion_tokens == 20 and reply.usage.total_tokens == 120
+
+
 @pytest.mark.parametrize('kind', ['timeout', 'http400'])
 def test_transport_failures_capture_exact_full_request_without_fabricating_response(monkeypatch, kind):
     configure()

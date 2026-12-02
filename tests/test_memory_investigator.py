@@ -108,6 +108,12 @@ def test_autonomous_multiround_loop_searches_reads_and_reports_long_evidence(jou
     assert observed["read"]["text"] == "VERIFIED_TEST: 12 passed"
     assert result["report"]["potential_memories"][0]["verification"] == "partial_evidence"
     assert result["report"]["potential_memories"][1]["verification"] == "evidence_read"
+    read_audit = result["round_audit"][2]["tool"]
+    assert read_audit["read_kind"] == "investigation"
+    coordinate, = read_audit["evidence_coordinates"]
+    assert coordinate["start"] == observed["read"]["start"]
+    assert coordinate["next_start"] == observed["read"]["next_start"]
+    assert "text" not in coordinate
     assert path.read_bytes() == before and files == set(path.parent.iterdir())
     assert all(len(message["content"]) < 20000 for messages, _, _ in model.calls for message in messages)
     assert all(call[2]["max_output_tokens"] <= CONFIG.max_output_tokens for call in model.calls)
@@ -230,8 +236,8 @@ def test_legacy_explicit_task_boundary_supported(journal):
 
 @pytest.mark.parametrize("config,expected,calls", [
     (replace(CONFIG, max_rounds=1), "round_budget_exhausted", 1),
-    (replace(CONFIG, max_tool_calls=1), "tool_call_budget_exhausted", 1),
-    (replace(CONFIG, max_tool_calls=0), "tool_call_budget_exhausted", 0),
+    (replace(CONFIG, max_tool_calls=1), "tool_call_budget_exhausted", 2),
+    (replace(CONFIG, max_tool_calls=0), "tool_call_budget_exhausted", 1),
     (replace(CONFIG, max_total_tokens=1), "total_token_budget_exhausted", 0),
     (replace(CONFIG, max_context_tokens=1), "context_budget_exhausted", 0),
 ])
@@ -456,25 +462,30 @@ def test_remaining_budget_refreshed_each_round_and_warning_allows_early_report(j
     assert result["usage"]["budget_charged_tokens"] > CONFIG.max_total_tokens - notices[-1]["total_tokens_remaining"]
 
 
-def test_low_token_budget_warns_before_a_complete_report(journal):
+def test_low_token_budget_forces_an_incomplete_report(journal):
     baseline = run(journal, Model(report()))["usage"]["budget_charged_tokens"]
 
     def finish(messages):
         notice = json.loads(messages[1]["content"])["remaining_budget"]
         assert notice["finish_soon"] and notice["tool_calls_remaining"] == CONFIG.max_tool_calls
+        assert notice["report_only"] is True
         return report()
 
     result = run(journal, Model(finish), replace(CONFIG, max_total_tokens=baseline + 512))
-    assert result["status"] == "complete" and result["usage"]["tool_calls"] == 0
+    assert result["status"] == "incomplete" and result["usage"]["tool_calls"] == 0
+    assert result["stop_reason"] == "total_token_budget_exhausted"
+    assert result["final_report"]["status"] == "generated"
 
 
 def test_model_ignoring_finish_warning_still_hits_hard_incomplete_limit(journal):
-    model = Model(tool("list_events"), tool("list_events"))
+    model = Model(tool("list_events"), tool("list_events"), tool("list_events"))
     result = run(journal, model, replace(CONFIG, max_tool_calls=2))
     notice = json.loads(model.calls[-1][0][1]["content"])["remaining_budget"]
-    assert notice["finish_soon"] and notice["tool_calls_remaining"] == 1
+    assert notice["finish_soon"] and notice["tool_calls_remaining"] == 0
+    assert notice["report_only"] is True
+    assert result["final_report"]["reason"] == "report_required_at_budget_limit"
     assert result["status"] == "incomplete" and result["stop_reason"] == "tool_call_budget_exhausted"
-    assert len(model.calls) == 2 and result["usage"]["tool_calls"] == 2
+    assert len(model.calls) == 3 and result["usage"]["tool_calls"] == 2
 
 
 def test_tool_interrupt_returns_explicit_incomplete(journal, monkeypatch):
@@ -539,7 +550,7 @@ def test_provider_exception_and_interrupt_are_bounded_and_sanitized(journal):
 
 def test_request_diagnostics_preserve_round_timing_budget_and_safe_provider_reason(journal, monkeypatch):
     import repopilot.memory.extraction_agent.investigator as investigator
-    clock = iter([100.0, 200.0, 201.23456])
+    clock = iter([100.0, 100.5, 200.0, 201.23456])
     monkeypatch.setattr(investigator, "perf_counter", lambda: next(clock))
     error = RuntimeError("Authorization: Bearer SHOULD_NEVER_APPEAR")
     error.status_code = 400

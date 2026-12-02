@@ -25,8 +25,14 @@ class AgentPipelineExtractor:
         for key in ("failure_stage", "request_error", "request_errors", "decision_error", "decision_errors", "recovery",
                     "report_validation", "evidence_backcheck", "debug_snapshot_paths"):
             if key in investigation:
-                diagnostic[key] = investigation[key]  # Bounded metadata only; never model text.
-        report.extraction_input["investigation"] = diagnostic
+                diagnostic[key] = investigation[key]  # Bounded controller diagnostics.
+        report.extraction_input["investigation"] = {
+            **diagnostic, "snapshot_id": investigation["snapshot_id"],
+            "budget_limits": investigation["budget_limits"], "round_audit": investigation["round_audit"],
+        }
+        for key in ("final_report", "partial_report"):
+            if key in investigation:
+                report.extraction_input["investigation"][key] = investigation[key]
         report.calls.append({"stage": "investigate", "usage": None, "cost_usd": None,
                              "agent_usage": investigation["usage"], "failed": investigation["status"] != "complete"})
         if investigation["status"] != "complete":

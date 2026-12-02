@@ -10,7 +10,7 @@ import pytest
 
 import repopilot.memory.pipeline as pipeline_module
 from repopilot.memory.consolidation_prompt import CONSOLIDATION_API_SCHEMA
-from repopilot.memory.extraction_agent.investigation_protocol import DECISION_RESPONSE_SCHEMA
+from repopilot.memory.extraction_agent.investigation_protocol import DECISION_RESPONSE_SCHEMA, REPORT_RESPONSE_SCHEMA
 from repopilot.memory.extraction_agent.report_conversion import InvestigationReportConverter, ReportConversionError
 from repopilot.memory.index import MemoryIndex
 from repopilot.memory.long_term_store import LongTermMemoryStore
@@ -32,7 +32,7 @@ class AgentModel(PipelineModel):
 
     def query_json(self, messages, schema, **options):
         assert self.log is None or read_session(self.log)["status"] == "submitted"
-        if schema == DECISION_RESPONSE_SCHEMA:
+        if schema in (DECISION_RESPONSE_SCHEMA, REPORT_RESPONSE_SCHEMA):
             initial = json.loads(messages[1]["content"])
             self.json_calls.append(("investigate", deepcopy(initial), options))
             if self.investigation == "failure":
@@ -289,6 +289,38 @@ def test_agent_budget_failures_remain_incomplete_without_store_effects(project, 
     assert result.status == "error" and result.reason == "agent_investigation_incomplete"
     assert result.details["stop_reason"] == reason
     assert not any(stage in ("extract", "consolidate") for stage, _, _ in model.json_calls)
+    assert_not_written(project)
+
+
+def test_forced_partial_report_is_journaled_without_entering_memory(project):
+    configure(max_rounds=1)
+    class FinalModel(AgentModel):
+        def query_json(self, messages, schema, **options):
+            reply = super().query_json(messages, schema, **options)
+            if schema == REPORT_RESPONSE_SCHEMA:
+                model_decision = json.loads(reply.content)
+                model_decision["decision"]["report"]["summary"] = "Credential in reply: " + self.api_key
+                return JsonReply(json.dumps(model_decision), reply.usage, reply.finish_reason)
+            return reply
+
+    model = FinalModel()
+    _, _, coding = run(project, model)
+    logged = reports(model.log)[-1]
+    audit = logged["extraction_input"]["investigation"]
+    assert coding.status == "submitted" and logged["status"] == "error"
+    assert audit["stop_reason"] == "round_budget_exhausted"
+    assert audit["final_report"]["status"] == "generated"
+    assert model.api_key not in json.dumps(logged)
+    assert "[REDACTED]" in audit["partial_report"]["summary"]
+    assert audit["budget_limits"]["max_total_tokens"] == 256000
+    assert audit["partial_report"]["potential_memories"][0]["verification"] == "evidence_read"
+    assert audit["report_validation"]["status"] == "passed"
+    final = audit["round_audit"][0]
+    assert final["phase"] == "final_report" and final["decision"] == "report"
+    assert final["balance_before"] - final["balance_after"] == final["charged_tokens"] == 250
+    assert final["settlement_basis"] == "actual_usage"
+    assert "round_audit" not in logged["details"]
+    assert [stage for stage, _, _ in model.json_calls] == ["investigate"]
     assert_not_written(project)
 
 

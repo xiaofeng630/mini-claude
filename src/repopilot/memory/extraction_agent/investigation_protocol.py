@@ -67,6 +67,8 @@ def _response_schema(schema):
 
 
 DECISION_RESPONSE_SCHEMA = _response_schema(DECISION_SCHEMA)
+REPORT_DECISION_SCHEMA = obj({"decision": DECISION_SCHEMA["properties"]["decision"]["anyOf"][-1]})
+REPORT_RESPONSE_SCHEMA = _response_schema(REPORT_DECISION_SCHEMA)
 
 INVESTIGATION_PROMPT = """You investigate ONE recorded coding task using read-only trajectory tools.
 Each response must be a decision: call one declared tool with arguments, or submit a report.
@@ -138,9 +140,8 @@ Unimportant unread events alone do not make a report incomplete.
 
 The host refreshes remaining_budget in the initial task message EVERY round. It counts the
 current request among rounds_remaining; total_tokens_remaining is before this request's charge.
-When finish_soon is true, prioritize submitting a report now, reserving a model round for it.
-The host stops immediately at the tool/round hard limits: report BEFORE exhausting them.
-With only one tool call remaining, report now instead of spending it on another read.
+When finish_soon is true, prioritize submitting a report now. The host reserves a report round
+and can switch to report-only mode when another investigation request would use that reserve.
 Any further backcheck must leave both tool and model-round budget for reporting.
 If evidence remains insufficient, submit
 report_incomplete instead of claiming completion. Hard budget stops remain incomplete.

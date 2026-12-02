@@ -218,6 +218,7 @@ class JsonReply:
     usage: TokenUsage | None = None
     finish_reason: str | None = None
     cost_usd: float | None = None
+    reasoning_tokens: int | None = None
 
 
 class SummaryError(ValueError):
@@ -343,7 +344,9 @@ class LitellmModel:
         reason = "tool_calls" if getattr(choice.message, "tool_calls", None) else getattr(choice, "finish_reason", None)
         hidden = getattr(response, "_hidden_params", {}) or {}
         cost = hidden.get("response_cost") if isinstance(hidden, dict) else None
-        return JsonReply(choice.message.content, TokenUsage.from_response(response), reason, cost)
+        completion_details = _response_field(_response_field(response, "usage"), "completion_tokens_details")
+        return JsonReply(choice.message.content, TokenUsage.from_response(response), reason, cost,
+                         _response_field(completion_details, "reasoning_tokens"))
 
     def summarize(self, conversation: str, max_context_tokens: int, *, max_output_tokens: int | None = None) -> SummaryReply:
         """发送无工具的摘要请求，输出额度同时受模型窗口和调用方预算限制。

@@ -158,15 +158,17 @@ def test_repeated_invalid_reports_stop_after_exactly_two_repairs(journal):
 
 
 @pytest.mark.parametrize("budget", ["round", "total_tokens", "context"])
-def test_report_repair_respects_existing_budgets_without_counting_unissued_requests(journal, budget):
+def test_report_repair_respects_existing_budgets_without_counting_unissued_requests(journal, budget, monkeypatch):
     if budget == "round":
         config = replace(CONFIG, max_rounds=1)
     elif budget == "total_tokens":
         baseline = run(journal, Model(invalid_report), replace(CONFIG, max_rounds=1))
         config = replace(CONFIG, max_total_tokens=baseline["usage"]["budget_charged_tokens"] + 128)
     else:
-        investigation = _Investigation(None, CONFIG, journal.write(), "t1", ())
-        config = replace(CONFIG, max_context_tokens=investigation._refresh_budget() + 1024 + 200)
+        from repopilot.memory.extraction_agent.investigation_protocol import REPORT_RESPONSE_SCHEMA
+        monkeypatch.setattr(_Investigation, "_input_tokens",
+                            lambda self, messages, schema: 2000 if schema is REPORT_RESPONSE_SCHEMA else 3000)
+        config = replace(CONFIG, max_context_tokens=4000)
     model = Model(invalid_report, report())
     result = run(journal, model, config)
     assert result["status"] == "incomplete"
@@ -219,6 +221,10 @@ def test_report_backcheck_can_read_and_cite_the_missing_half_of_a_tool_pair(jour
     result = run(journal, Model(tool("list_events"), first_read, submit, fill_gap, submit))
     assert result["status"] == "complete" and result["usage"]["tool_calls"] == 3
     assert result["evidence_backcheck"]["gaps"][0]["reason"] == gap
+    assert result["round_audit"][2]["evidence_backcheck"] == result["evidence_backcheck"]
+    read = result["round_audit"][3]
+    assert read["phase"] == "evidence_backcheck" and read["tool"]["read_kind"] == "evidence_backcheck"
+    assert read["tool"]["evidence_coordinates"][0]["part"] == other_part
     converted = InvestigationReportConverter().convert(result, journal.path, "t1")
     assert converted.raw_memory.extraction.candidates[0].evidence_status == "verified"
 
@@ -269,7 +275,7 @@ def test_incomplete_tool_pair_stays_weak_when_backcheck_cannot_complete(journal,
         assert json.loads(messages[-1]["content"])["evidence_backcheck_feedback"]["gaps"]
         return report(candidate)
 
-    config = replace(CONFIG, max_rounds=3 if budget == "no_room" else 6)
+    config = replace(CONFIG, max_rounds=4 if budget == "no_room" else 6)
     model = Model(tool("list_events"), read_input, submit, resubmit)
     result = run(journal, model, config)
     assert result["status"] == "complete" and result["usage"]["tool_calls"] == 2

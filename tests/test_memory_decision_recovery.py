@@ -172,6 +172,7 @@ def test_transient_server_error_is_retried_once_and_accounted(journal, monkeypat
     assert result["status"] == "complete" and len(model.calls) == result["usage"]["rounds"] == 2
     assert result["usage"]["reported_tokens"] == 150 and result["usage"]["usage_missing_calls"] == 1
     assert result["usage"]["budget_charged_tokens"] > 2 * CONFIG.max_output_tokens
+    assert [entry["settlement_basis"] for entry in result["round_audit"]] == ["missing_usage", "partial_usage"]
     assert result["request_errors"][0]["http_status"] == status and "request_error" not in result
     assert result["recovery"]["request_retries"] == 1
     assert all(call[2]["timeout_seconds"] == CONFIG.timeout_seconds for call in model.calls)
