@@ -1,5 +1,5 @@
 import os
-import subprocess
+import signal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,8 +10,23 @@ from repopilot.environment import LocalEnvironment, Observation
 class RecordedProcess:
     returncode = 0
 
-    def communicate(self, timeout=None):
-        return "ok\n", None
+    def __init__(self, output=b"ok\n", *, keep_pipe_open=False):
+        reader, self.writer = os.pipe()
+        self.stdout = os.fdopen(reader, "rb")
+        os.write(self.writer, output)
+        if not keep_pipe_open:
+            self.close_writer()
+
+    def close_writer(self):
+        if self.writer is not None:
+            os.close(self.writer)
+            self.writer = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
 
 
 with TemporaryDirectory() as directory:
@@ -56,35 +71,34 @@ with TemporaryDirectory() as directory:
                                    access="read").returncode == 0
         assert environment.execute("python3 backend/start.py &\nsleep 3\n").returncode == 126
 
-    class LeakedPipeProcess:
-        pid = 12345
-        returncode = 0
+    leaked = RecordedProcess(b"partial output\n", keep_pipe_open=True)
+    def stop_leaked_process(process, signum):
+        assert process is leaked
+        if signum == signal.SIGTERM:
+            leaked.close_writer()
 
-        def communicate(self, timeout=None):
-            raise subprocess.TimeoutExpired("bash", timeout)
-
-        def poll(self):
-            return 0
-
-    leaked = LeakedPipeProcess()
     with patch("repopilot.environment.subprocess.Popen", return_value=leaked), \
-         patch.object(LocalEnvironment, "_stop_process") as stop, \
-         patch.object(LocalEnvironment, "_collect_stopped_output", return_value="partial output\n"):
+         patch.object(LocalEnvironment, "_signal_process", side_effect=stop_leaked_process) as stop:
         result = LocalEnvironment(project).execute("echo ready")
         assert result.returncode == 126
+        assert result.output.startswith("partial output\n")
         assert result.output.endswith("background process kept the command output open and was stopped.\n")
-        stop.assert_called_once_with(leaked)
+        assert result.output_incomplete_reason == "detached"
+        stop.assert_any_call(leaked, signal.SIGTERM)
 
-    class LongRunningProcess:
-        args = ["/bin/bash", "-c", "run-server"]
-
-    running = LongRunningProcess()
+    running = RecordedProcess()
     assert LocalEnvironment(project).timeout == 300
-    with patch("repopilot.environment.time.monotonic", side_effect=[0, 301]), \
-         patch.object(LocalEnvironment, "_stop_process") as stop, \
-         patch.object(LocalEnvironment, "_collect_stopped_output", return_value="started\n"):
+    def timeout_after_partial_output(process, selector, capture, seconds, *, running=False):
+        assert running and seconds == 300
+        capture.append(b"started\n")
+        return "timeout"
+
+    with patch.object(LocalEnvironment, "_drain_output", side_effect=timeout_after_partial_output), \
+         patch.object(LocalEnvironment, "_stop_process") as stop:
         result = LocalEnvironment(project, timeout=600)._wait_for_command(running)
-        assert result == Observation("started\nCommand timed out after 300 seconds.\n", 124)
-        stop.assert_called_once_with(running)
+        assert result == Observation("started\nCommand timed out after 300 seconds.\n", 124,
+                                     output_bytes=8, output_incomplete_reason="timeout")
+        stop.assert_called_once()
+        assert stop.call_args.args[0] is running
 
 print("PASS: sandbox preserves filesystem boundaries while allowing network access")

@@ -21,7 +21,7 @@ repopilot
 
 RepoPilot uses the current directory as its workspace. Enter a task, wait for its summary, then enter another task in the same conversation. The agent keeps earlier tasks, command results, and summaries as context. It can answer questions directly without running a command or changing files. Press Ctrl-C while a task is running to stop that task and return to the prompt; commands already completed may have changed files. At the task prompt, type `/exit` or press Ctrl-D or Ctrl-C to leave.
 The interactive task prompt supports long text and bracketed paste: paste a complete task, including multiple lines, then press Enter to submit it as one task. Redirected input remains one task per line. Model context budgets still apply after input.
-The terminal shows a brief model-written progress update and the command for each step. Raw command output stays in the model context and JSON run record; it is not printed in the terminal.
+The terminal shows a brief model-written progress update and the command for each step. The model context and JSON run record contain the command result or a preview with a reference to its archive.
 Long-running commands such as training run in the foreground with no fixed 30-second timeout. RepoPilot prints a running notice every 30 seconds, waits for the command to finish, and then lets the agent report the result. Common background launch forms are rejected to prevent accidental detached training. Press Ctrl-C to stop the active command and return to the task prompt.
 
 Run records are saved to `~/.repopilot/projects/<project-name>-<path-hash>/sessions/`, one append-only JSONL file per conversation. Each line has an event ID, session ID, parent event ID, timestamp, and type. Message events retain the original user, assistant, and tool messages; model-call events include token usage. Tool results link to tool calls by ID. A `context_update` event records the current model context when the existing compaction mechanism replaces it; earlier events remain in the file. The path hash keeps projects with the same name separate. Each project folder also has a `project.json` file containing its resolved path. The CLI prints the record path when the conversation starts. On launch, RepoPilot moves recognizable older JSON records from the shared `~/.repopilot/runs/` folder into their project folders; unrecognized records stay where they are.
@@ -44,7 +44,8 @@ source or installation location does not select a workspace or runtime directory
     ├── project.json                   # Resolved target-project path
     ├── sessions/<session-id>.jsonl     # Append-only conversation records
     ├── downloads/                     # Partial downloads, created on demand
-    └── tool-results/<artifact-id>/     # Full archived tool output, on demand
+    ├── bash-outputs/                   # Raw Bash output archives, on demand
+    └── tool-results/<artifact-id>/     # Tool messages archived for context cleanup
 
 <target-project>/.repopilot/
 └── skills/<name>/SKILL.md              # Project skills, override user names
@@ -127,7 +128,7 @@ one run, repeat `--settings-home` with directories that each contain a private
 `.repopilot/settings.json` in the same format. Results are numbered in profile
 order.
 
-Context management is progressive. Oversized tool results are saved as complete JSON files under `~/.repopilot/projects/<project-id>/tool-results/<artifact-id>/`; the model receives a bounded preview, an omission marker, and `output_file`. Bash can read these archives and other local files without an additional read approval. Error previews retain diagnostic lines and more of the output tail. These files are not automatically deleted, because resumed conversations may still reference them. Back up archives with sessions. Older `<project>/.repopilot-tool-results/` files and their recorded paths remain valid and are not moved or deleted automatically.
+Context management is progressive. The model receives a bounded preview, an omission marker, and `output_file` for oversized tool results. Context cleanup reuses existing raw Bash archives. Other results are archived as JSON under `~/.repopilot/projects/<project-id>/tool-results/<artifact-id>/`. Bash can read both kinds of archives without an additional read approval. Error previews retain diagnostic lines and more of the output tail. These files are not automatically deleted, because resumed conversations may still reference them. Back up archives with sessions. Older `<project>/.repopilot-tool-results/` files and their recorded paths remain valid and are not moved or deleted automatically.
 
 Before each model request, RepoPilot first cleans older tool results without calling a model. It prioritizes large successful outputs, keeps error diagnostics, and preserves the latest three complete interactions by default. Each interaction includes its preceding user messages, one assistant response, and all matching tool results. Pending requests and incomplete tool interactions are always retained and do not count toward those three completed interactions. A long task can contain many such interactions, so earlier tool steps can still be compacted while that task continues.
 
@@ -472,6 +473,24 @@ and project symlinks pointing outside the writable roots still require approval;
 protected configuration files retain their write restrictions.
 
 For a remote file such as a pretrained model, the agent can use a normal Bash download command or call `download_file` with an HTTPS URL and a new destination inside the project. Both run without a download confirmation. The dedicated tool shows progress and keeps a partial file under `~/.repopilot/projects/<project-id>/downloads/` so a later request for the same URL and destination can resume it. A failed download ends the current task instead of silently changing the training strategy. Download events are saved in the session record.
+
+## Large Bash output
+
+Bash captures stdout and stderr in one stream. Small text results are returned
+inline. Above 64 KiB, or when a short result cannot be decoded as text, RepoPilot
+stores the original bytes in `~/.repopilot/projects/<project-id>/bash-outputs/`.
+The tool result and session journal contain the archive path, retained byte count,
+completion status, and a short preview. Bash can read the archive by byte range,
+for example with `head -c`, or search it directly. The sandbox makes this directory
+read-only to commands. The existing context character limit also applies to previews.
+
+Set `REPOPILOT_BASH_MEMORY_BYTES` to change the inline threshold (maximum 8 MiB),
+`REPOPILOT_BASH_MAX_BYTES` to change the per-command archive limit (default 256 MiB),
+and `REPOPILOT_BASH_PROJECT_BYTES` to change the project archive quota (default
+1 GiB). Reaching either disk limit stops the command and marks the result incomplete.
+Timeouts and interrupts also mark partial results. Archives remain available for
+later sessions. Removing old archives on the host frees quota and breaks their old
+references. A `.part` file may reserve quota after an abrupt host process exit.
 
 ## Tests
 

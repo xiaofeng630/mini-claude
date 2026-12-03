@@ -2,16 +2,25 @@
 
 from pathlib import Path
 
-from repopilot.environment import Observation, default_writable_roots
+from repopilot.environment import BashInterrupted, Observation, default_writable_roots
 from repopilot.skills import SkillError
 
-from .types import AccessAudit, DownloadAudit, ToolContext, ToolResult
+from .types import AccessAudit, DownloadAudit, ToolContext, ToolInterrupted, ToolResult
+
+
+def _execute_shell(context: ToolContext, command: str, **kwargs) -> Observation:
+    try:
+        result = context.environment.execute(command, **kwargs)
+    except BashInterrupted as error:
+        raise ToolInterrupted(error.observation.tool_content()) from None
+    # Custom environments have historically needed only output and returncode.
+    return result if isinstance(result, Observation) else Observation(result.output, result.returncode)
 
 
 def execute_bash(arguments: dict, context: ToolContext) -> ToolResult:
     """执行已校验命令，保持环境的退出码和输出结构。"""
-    observation = context.environment.execute(arguments["command"])
-    return ToolResult(content={"returncode": observation.returncode, "output": observation.output})
+    observation = _execute_shell(context, arguments["command"])
+    return ToolResult(content=observation.tool_content())
 
 
 def execute_access(arguments: dict, context: ToolContext) -> ToolResult:
@@ -38,9 +47,9 @@ def execute_access(arguments: dict, context: ToolContext) -> ToolResult:
         try:
             if default_write:
                 # 不新增路径授权：命令内的其他写入和软链接仍受原始沙箱约束。
-                observation = context.environment.execute(command)
+                observation = _execute_shell(context, command)
             else:
-                observation = context.environment.execute(command, extra_path=path, access=access)
+                observation = _execute_shell(context, command, extra_path=path, access=access)
         except BaseException:
             # 工具没有正常返回时，仍把已经作出的审批决定交给 Agent。
             if context.record_event is not None:
@@ -50,7 +59,7 @@ def execute_access(arguments: dict, context: ToolContext) -> ToolResult:
         observation = Observation(f"User denied {access} access to {path}.\n", 126)
 
     return ToolResult(
-        content={"returncode": observation.returncode, "output": observation.output},
+        content=observation.tool_content(),
         events=[audit],
     )
 

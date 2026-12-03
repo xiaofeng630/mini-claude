@@ -298,6 +298,9 @@ def _preview(text: str, size: int, failed: bool, tool_name: str) -> str:
     return text[:head] + marker + diagnostics + (text[-tail:] if tail else "")
 
 
+_RAW_OUTPUT_FIELDS = ("output_format", "output_bytes", "output_complete", "output_incomplete_reason")
+
+
 def limit_tool_message(message: dict, tool_name: str, max_chars: int,
                        archive: Callable[[str], Path], *, micro: bool = False) -> tuple[dict, dict | None]:
     """先归档完整工具结果，再生成受字符上限约束的 content。
@@ -341,7 +344,10 @@ def limit_tool_message(message: dict, tool_name: str, max_chars: int,
         if size == 0:
             # 自定义工具可能把大内容放在 output 之外；同样落盘后整体预览。
             if known_output:
-                data = {key: data[key] for key in ("returncode", "output_file", "output_compacted") if key in data}
+                keys = ("returncode", "output_file", "output_compacted")
+                if data.get("output_format") == "raw":
+                    keys += _RAW_OUTPUT_FIELDS
+                data = {key: data[key] for key in keys if key in data}
                 known_output = False
                 original = content
                 size = max_chars
@@ -390,6 +396,8 @@ def _status_tool_message(message: dict, tool_name: str, max_chars: int,
     description = f"{tool_name or 'Tool'}: {status}. " + diagnostic
     data = {"status": status, "output": description[:160].strip(),
             "output_file": str(path), "output_compacted": "status"}
+    if payload.get("output_format") == "raw":
+        data.update({key: payload[key] for key in _RAW_OUTPUT_FIELDS if key in payload})
     if "returncode" in payload:
         data["returncode"] = code
     shortened = json.dumps(data, ensure_ascii=False)

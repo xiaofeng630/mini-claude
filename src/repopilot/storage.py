@@ -1,11 +1,59 @@
 """Local, project-scoped storage for RepoPilot conversations."""
 
+import fcntl
 import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
+
+
+def bash_output_directory(repo: Path) -> Path:
+    return project_storage_path(repo) / "bash-outputs"
+
+
+@contextmanager
+def _bash_output_lock(directory: Path):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    descriptor = os.open(directory / ".quota.lock", flags, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def reserve_bash_output(repo: Path, command_limit: int, project_limit: int):
+    """Reserve a sparse file's logical size against the project quota."""
+    directory = project_storage(repo) / "bash-outputs"
+    if directory.is_symlink():
+        raise ValueError(f"Bash output directory must not be a symbolic link: {directory}")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    with _bash_output_lock(directory):
+        used = sum(path.lstat().st_size for path in directory.iterdir() if path.suffix in {".part", ".raw"})
+        capacity = min(command_limit, project_limit - used)
+        if capacity <= 0:
+            return None
+        path = directory / f"{uuid4().hex}.part"
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        stream = os.fdopen(descriptor, "r+b", buffering=0)
+        try:
+            stream.truncate(capacity)
+        except BaseException:
+            stream.close()
+            path.unlink()
+            raise
+        return path, stream, capacity
+
+
+def publish_bash_output(path: Path) -> Path:
+    destination = path.with_suffix(".raw")
+    with _bash_output_lock(path.parent):
+        path.rename(destination)
+    return destination
 
 
 def save_tool_output(repo: Path, session_id: str, content: str) -> Path:

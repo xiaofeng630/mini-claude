@@ -997,6 +997,8 @@ class Agent:
                     "content": json.dumps(error.content if isinstance(error, ToolInterrupted) else
                                           {"returncode": 130, "output": "Command interrupted by the user; partial changes may remain.\n"}),
                 })
+                if isinstance(error, ToolInterrupted) and name in {"bash", "bash_with_access"}:
+                    self._limit_tool_output(result, name, output)
             messages.append({
                 "role": "user",
                 "content": "[RepoPilot] The user interrupted the previous task. Wait for their next task.",

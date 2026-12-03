@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -10,13 +11,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from repopilot.storage import mcp_config_path, project_storage, settings_path
+from repopilot.bash_capture import READ_BYTES, BashCapture
+from repopilot.storage import bash_output_directory, mcp_config_path, project_storage, settings_path
 
 MAX_BASH_COMMAND_SECONDS = 300
+MAX_INLINE_BASH_BYTES = 8 * 1024**2
+STOP_GRACE_SECONDS = 5
 
 
 def default_writable_roots(cwd: Path) -> tuple[Path, Path]:
@@ -38,6 +42,30 @@ class Observation:
     # 命令的退出状态码
     # 通常 0 表示成功，非 0 表示失败或特殊状态
     returncode: int
+    output_file: Path | None = None
+    output_bytes: int | None = None
+    output_incomplete_reason: str | None = None
+
+    @property
+    def output_complete(self) -> bool:
+        return self.output_incomplete_reason is None
+
+    def tool_content(self) -> dict:
+        content = {"returncode": self.returncode, "output": self.output}
+        if self.output_file is not None:
+            content.update(output_file=str(self.output_file), output_format="raw",
+                           output_compacted="capture")
+        if self.output_bytes is not None:
+            content.update(output_bytes=self.output_bytes, output_complete=self.output_complete)
+        if not self.output_complete:
+            content["output_incomplete_reason"] = self.output_incomplete_reason
+        return content
+
+
+class BashInterrupted(KeyboardInterrupt):
+    def __init__(self, observation: Observation):
+        super().__init__("Bash command interrupted")
+        self.observation = observation
 
 
 @dataclass
@@ -49,11 +77,21 @@ class LocalEnvironment:
 
     # Shell 执行超时时间（单位：秒）
     timeout: float | None = MAX_BASH_COMMAND_SECONDS
+    output_memory_bytes: int = field(
+        default_factory=lambda: int(os.getenv("REPOPILOT_BASH_MEMORY_BYTES", 64 * 1024)))
+    output_max_bytes: int = field(
+        default_factory=lambda: int(os.getenv("REPOPILOT_BASH_MAX_BYTES", 256 * 1024**2)))
+    output_project_bytes: int = field(
+        default_factory=lambda: int(os.getenv("REPOPILOT_BASH_PROJECT_BYTES", 1024**3)))
 
     def __post_init__(self) -> None:
 
         # 将工作目录转换为规范化的绝对路径
         self.cwd = self.cwd.resolve()
+        if not 0 < self.output_memory_bytes <= min(MAX_INLINE_BASH_BYTES, self.output_max_bytes):
+            raise ValueError("Bash memory threshold must be positive, at most 8 MiB, and within the command limit")
+        if self.output_project_bytes <= 0:
+            raise ValueError("Bash project output quota must be positive")
 
     def download(self, url: str, destination: Path) -> Observation:
         """将 HTTPS 文件断点续传到项目内的新路径。
@@ -275,6 +313,7 @@ class LocalEnvironment:
         settings_file = self.cwd / "settings.json"
         global_settings_file = settings_path(home)
         mcp_config = mcp_config_path(home)
+        archive_directory = bash_output_directory(self.cwd)
         if extra_path is not None:
             extra_path = extra_path.resolve()
             if access == "write":
@@ -337,10 +376,10 @@ class LocalEnvironment:
             profile.append(f"(deny file-write* (literal {json.dumps(str(settings_file))}))")
             profile.append(f"(deny file-write* (literal {json.dumps(str(global_settings_file))}))")
             profile.append(f"(deny file-write* (literal {json.dumps(str(mcp_config))}))")
-            # Protect the config location as well as its contents: an approved
-            # parent write must not rename an ancestor then replace mcp.json.
+            profile.append(f"(deny file-write* (subpath {json.dumps(str(archive_directory))}))")
+            # Protect configuration and archive locations from ancestor renames.
             profile.extend(f"(deny file-write-unlink (literal {json.dumps(str(parent))}))"
-                           for parent in mcp_config.parents)
+                           for parent in dict.fromkeys((*mcp_config.parents, *archive_directory.parents)))
             profile_path = Path(directory) / "profile.sb"
             profile_path.write_text("\n".join(profile) + "\n")
             process = subprocess.Popen(
@@ -361,63 +400,94 @@ class LocalEnvironment:
                 # 将标准错误合并到标准输出
                 stderr=subprocess.STDOUT,
 
-                # 将字节输出解码为字符串
-                text=True,
-
                 # 独立进程组使超时和 Ctrl-C 能覆盖此命令启动的子进程。
                 start_new_session=True,
             )
             return self._wait_for_command(process)
 
     def _wait_for_command(self, process: subprocess.Popen) -> Observation:
-        """每 30 秒报告进度；超时/中断时清理整个进程组，再限时收集输出。"""
-        started = time.monotonic()
+        """Drain a binary pipe, with bounded capture and bounded group cleanup."""
         limit = min(self.timeout, MAX_BASH_COMMAND_SECONDS) if self.timeout is not None else MAX_BASH_COMMAND_SECONDS
+        capture = BashCapture(self.cwd, self.output_memory_bytes, self.output_max_bytes, self.output_project_bytes)
+        reason = None
         try:
-            while True:
-                # 每条命令最多运行五分钟；调用方可以设置更短的时限。
-                remaining = limit - (time.monotonic() - started)
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(process.args, limit)
+            with process.stdout, selectors.DefaultSelector() as selector:
                 try:
-                    output, _ = process.communicate(timeout=min(30, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    if process.poll() is not None:
-                        # Shell 已退出但子孙进程仍持有管道，不能无限等待 EOF。
-                        self._stop_process(process)
-                        output = self._collect_stopped_output(process)
-                        return Observation(
-                            output + "A background process kept the command output open and was stopped.\n",
-                            126,
-                        )
-                    if time.monotonic() - started >= limit:
-                        raise
-                    print(f"  Command still running ({int(time.monotonic() - started)} seconds)...", flush=True)
-        except subprocess.TimeoutExpired:
-            self._stop_process(process)
-            output = self._collect_stopped_output(process)
-            return Observation(output + f"Command timed out after {limit} seconds.\n", 124)
-        except BaseException:
-            self._stop_process(process)
-            self._collect_stopped_output(process)
-            raise
-        return Observation(output, process.returncode)
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    reason = self._drain_output(process, selector, capture, limit, running=True)
+                except KeyboardInterrupt:
+                    reason = "interrupted"
+                finally:
+                    if reason or process.returncode is None or selector.get_map():
+                        self._stop_process(process, selector, capture)
+            output, path, retained, failure = capture.finish()
+        finally:
+            capture.close()
+
+        reason = reason or failure
+        if reason is None:
+            return Observation(output, process.returncode, path, retained if path else None)
+
+        code, detail = {
+            "timeout": (124, f"Command timed out after {limit} seconds."),
+            "detached": (126, "A background process kept the command output open and was stopped."),
+            "interrupted": (130, "Command interrupted by the user; partial changes may remain."),
+            "command_output_limit": (125, "Bash output exceeded the per-command archive limit."),
+            "project_output_quota": (125, "Bash output exceeded the project archive quota."),
+            "archive_error": (125, "Bash output could not be archived."),
+        }[reason]
+        separator = "\n" if output and not output.endswith("\n") and path else ""
+        observation = Observation(output + separator + detail + "\n", code, path, retained, reason)
+        if reason == "interrupted":
+            raise BashInterrupted(observation)
+        return observation
 
     @staticmethod
-    def _stop_process(process: subprocess.Popen) -> None:
-        """先向命令进程组发送 SIGTERM；组信号受限时逐个终止同组成员。"""
+    def _drain_output(process, selector, capture, seconds, *, running=False):
+        started = time.monotonic()
+        deadline = started + seconds
+        progress_at = started + 30
+        while (now := time.monotonic()) < deadline:
+            if running and now >= progress_at:
+                if selector.get_map() and process.poll() is not None:
+                    return "detached"
+                print(f"  Command still running ({int(now - started)} seconds)...", flush=True)
+                progress_at = now + 30
+            if not selector.get_map():
+                try:
+                    process.wait(timeout=min(deadline - now, progress_at - now) if running else deadline - now)
+                except subprocess.TimeoutExpired:
+                    continue
+                return None
+            events = selector.select(min(deadline - now, 0.25))
+            if not events:
+                if running and process.poll() is not None:
+                    return "detached"
+                continue
+            key, _ = events[0]
+            chunk = os.read(key.fd, READ_BYTES)
+            if not chunk:
+                selector.unregister(key.fd)
+            else:
+                capture.append(chunk)
+                if running and capture.failure:
+                    return capture.failure
+        return "timeout"
+
+    @staticmethod
+    def _signal_process(process: subprocess.Popen, signum: int) -> None:
+        """Signal the entire command group, falling back to individual members on macOS."""
         try:
-            os.killpg(process.pid, signal.SIGTERM)
+            os.killpg(process.pid, signum)
         except ProcessLookupError:
             pass
         except PermissionError:
             # macOS can reject a group signal even when individual members
             # remain signalable. Target only this command's new process group.
-            LocalEnvironment._signal_group_members(process.pid, signal.SIGTERM)
+            LocalEnvironment._signal_group_members(process.pid, signum)
             if process.poll() is None:
                 try:
-                    process.terminate()
+                    process.send_signal(signum)
                 except (ProcessLookupError, PermissionError):
                     pass
 
@@ -428,8 +498,8 @@ class LocalEnvironment:
         if ps is None:
             return
         try:
-            listing = subprocess.run([ps, "-axo", "pid=,pgid="], capture_output=True, text=True)
-        except OSError:
+            listing = subprocess.run([ps, "-axo", "pid=,pgid="], capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
             return
         if listing.returncode != 0:
             return
@@ -445,25 +515,14 @@ class LocalEnvironment:
                     pass
 
     @staticmethod
-    def _collect_stopped_output(process: subprocess.Popen) -> str:
-        """等待 5 秒收集输出，必要时 SIGKILL 并再等 5 秒，避免管道永久挂起。"""
+    def _stop_process(process, selector, capture):
+        """Drain pending bytes while stopping the command group, escalating to SIGKILL."""
+        LocalEnvironment._signal_process(process, signal.SIGTERM)
         try:
-            output, _ = process.communicate(timeout=5)
-            return output
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                LocalEnvironment._signal_group_members(process.pid, signal.SIGKILL)
-                if process.poll() is None:
-                    try:
-                        process.kill()
-                    except (ProcessLookupError, PermissionError):
-                        pass
-            try:
-                output, _ = process.communicate(timeout=5)
-                return output
-            except subprocess.TimeoutExpired:
-                return "Command was stopped but a descendant kept its output pipe open.\n"
+            if LocalEnvironment._drain_output(process, selector, capture, STOP_GRACE_SECONDS) is None:
+                return
+        finally:
+            # A descendant can close stdout before exiting. Signal the group
+            # even after EOF; the shell itself was already reaped in that case.
+            LocalEnvironment._signal_process(process, signal.SIGKILL)
+        LocalEnvironment._drain_output(process, selector, capture, STOP_GRACE_SECONDS)
