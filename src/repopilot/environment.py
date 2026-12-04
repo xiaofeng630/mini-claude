@@ -268,6 +268,45 @@ class LocalEnvironment:
 
         return detached
 
+    def _shell_environment(self) -> dict[str, str]:
+        """Build the filtered environment for a non-interactive Bash command."""
+        conda_installation = self._conda_installation()
+        # Do not pass model keys or unrelated host secrets to agent commands.
+        inherited = {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "TMP", "TEMP",
+                     "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYTHONPATH",
+                     "http_proxy", "https_proxy", "no_proxy", "all_proxy", "HTTP_PROXY",
+                     "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "CURL_CA_BUNDLE",
+                     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"}
+        child_env = {name: value for name, value in os.environ.items()
+                     if name in inherited or name.startswith("LC_")}
+        if conda_installation is not None:
+            conda_bin = str(conda_installation / "bin")
+            current_path = child_env.get("PATH", "")
+            if conda_bin not in current_path.split(os.pathsep):
+                child_env["PATH"] = os.pathsep.join(filter(None, (current_path, conda_bin)))
+        return child_env
+
+    def _sandbox_environment(self, scratch: Path) -> dict[str, str]:
+        env = self._shell_environment()
+        env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+        return env
+
+    def _sandbox_rules(self, scratch: Path, extra_write: Path | None) -> list[str]:
+        writes = [*default_writable_roots(self.cwd), scratch]
+        if extra_write is not None:
+            writes.append(extra_write)
+        rules = [
+            "(allow user-preference-read)", "(allow mach-lookup)",
+            "(allow ipc-posix-shm)", "(allow ipc-posix-sem)",
+            "(allow iokit-open)", "(allow iokit-get-properties)",
+            "(allow sysctl-read)", "(allow file-ioctl)",
+            "(allow file-read*)", "(allow network*)",
+        ]
+        rules.extend(f"(allow file-write* (subpath {json.dumps(str(path))}))" for path in writes)
+        rules.extend(f"(allow file-write* (literal {json.dumps(path)}))"
+                     for path in ("/dev/null", "/dev/zero", "/dev/tty"))
+        return rules
+
     def execute(self, command: str, *, extra_path: Path | None = None,
                 access: str | None = None) -> Observation:
         """在临时沙箱中执行前台 Bash 命令，并等待完成或中断。
@@ -297,16 +336,8 @@ class LocalEnvironment:
         if (extra_path is None) != (access is None) or access not in (None, "read", "write"):
             raise ValueError("extra_path requires read or write access")
 
-        # Reads need no additional grant; writes stay limited to approved paths.
-        conda_installation = self._conda_installation()
-
         # 获取当前用户家目录
         home = Path.home().resolve()
-
-        # 默认允许写入：
-        # ① 当前项目目录
-        # ② 系统 /tmp 目录
-        writes = list(default_writable_roots(self.cwd))
 
         # 一些需要额外保护的文件
         credential_file = self.cwd / ".repopilot.json"
@@ -314,33 +345,14 @@ class LocalEnvironment:
         global_settings_file = settings_path(home)
         mcp_config = mcp_config_path(home)
         archive_directory = bash_output_directory(self.cwd)
-        if extra_path is not None:
-            extra_path = extra_path.resolve()
-            if access == "write":
-                if extra_path in {credential_file, settings_file, global_settings_file, mcp_config}:
-                    return Observation("RepoPilot's configuration cannot be modified by agent commands.\n", 126)
-                writes.append(extra_path)
-        # Do not pass model keys or unrelated host secrets to agent commands.
-        inherited = {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "TMP", "TEMP",
-                     "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYTHONPATH",
-                     "http_proxy", "https_proxy", "no_proxy", "all_proxy", "HTTP_PROXY",
-                     "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "CURL_CA_BUNDLE",
-                     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"}
-        child_env = {name: value for name, value in os.environ.items()
-                     if name in inherited or name.startswith("LC_")}
-        if conda_installation is not None:
-            conda_bin = str(conda_installation / "bin")
-            current_path = child_env.get("PATH", "")
-            if conda_bin not in current_path.split(os.pathsep):
-                child_env["PATH"] = os.pathsep.join(filter(None, (current_path, conda_bin)))
+        extra_write = extra_path.resolve() if access == "write" else None
+        if extra_write in {credential_file, settings_file, global_settings_file, mcp_config}:
+            return Observation("RepoPilot's configuration cannot be modified by agent commands.\n", 126)
 
         with tempfile.TemporaryDirectory(prefix="repopilot-sandbox-") as directory:
             scratch = Path(directory) / "scratch"
             scratch.mkdir(mode=0o700)
-            writes.append(scratch)
-            child_env["TMPDIR"] = str(scratch)
-            child_env["TMP"] = str(scratch)
-            child_env["TEMP"] = str(scratch)
+            child_env = self._sandbox_environment(scratch)
             profile = [
                 # 沙箱配置版本
                 "(version 1)",
@@ -354,24 +366,8 @@ class LocalEnvironment:
                 # 允许部分进程信息查询和信号操作
                 "(allow process-info* (target same-sandbox))",
                 "(allow signal (target same-sandbox))",
-
-                # 其他系统能力
-                "(allow user-preference-read)", "(allow mach-lookup)",
-                "(allow ipc-posix-shm)", "(allow ipc-posix-sem)",
-                "(allow iokit-open)", "(allow iokit-get-properties)",
-                "(allow sysctl-read)", "(allow file-ioctl)",
-
-                # 读取与网络开放，写入仍由后面的路径规则控制。
-                "(allow file-read*)",
-                "(allow network*)",
             ]
-
-            # 允许向指定目录写入文件
-            profile.extend(f"(allow file-write* (subpath {json.dumps(str(path))}))" for path in writes)
-
-            # 保留特殊设备写入和配置文件写保护；读取不设路径黑名单。
-            profile.extend(f"(allow file-write* (literal {json.dumps(path)}))"
-                           for path in ("/dev/null", "/dev/zero", "/dev/tty"))
+            profile.extend(self._sandbox_rules(scratch, extra_write))
             profile.append(f"(deny file-write* (literal {json.dumps(str(credential_file))}))")
             profile.append(f"(deny file-write* (literal {json.dumps(str(settings_file))}))")
             profile.append(f"(deny file-write* (literal {json.dumps(str(global_settings_file))}))")

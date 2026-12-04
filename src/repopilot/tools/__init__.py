@@ -1,3 +1,5 @@
+from collections.abc import Collection
+
 from .registry import ToolRegistry
 from .parsers import parse_bash, parse_bash_with_access, parse_download_file, parse_finish, parse_load_skill
 from .schemas import BASH_TOOL, BASH_WITH_ACCESS_TOOL, DOWNLOAD_TOOL, FINISH_TOOL, LOAD_SKILL_TOOL
@@ -15,20 +17,23 @@ _DEFAULT_TOOLS = (
 )
 
 
-def create_default_registry() -> ToolRegistry:
+def create_default_registry(*, names: Collection[str] | None = None) -> ToolRegistry:
     """创建包含当前内置工具的注册表。"""
 
     registry = ToolRegistry()
 
     for schema, parser, _handler in _DEFAULT_TOOLS:
-        registry.register(schema, parser)
+        if names is None or schema["function"]["name"] in names:
+            registry.register(schema, parser)
 
     return registry
 
 
-def create_default_executor() -> ToolExecutor:
+def create_default_executor(*, names: Collection[str] | None = None) -> ToolExecutor:
     """创建与默认 Registry 完全对应的内置工具执行器。"""
     executor = ToolExecutor()
     for schema, _parser, handler in _DEFAULT_TOOLS:
-        executor.register(schema["function"]["name"], handler)
+        name = schema["function"]["name"]
+        if names is None or name in names:
+            executor.register(name, handler)
     return executor

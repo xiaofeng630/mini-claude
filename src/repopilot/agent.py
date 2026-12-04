@@ -414,6 +414,7 @@ class Agent:
     executor: ToolExecutor = field(default_factory=create_default_executor)
     context_settings: ContextSettings = field(default_factory=ContextSettings)
     memory_index_max_tokens: int = DEFAULT_INDEX_TOKENS
+    discover_skills: bool = field(default=True, kw_only=True)
     _session: RunResult | None = field(default=None, init=False, repr=False)
     _artifact_id: str = field(default_factory=lambda: uuid4().hex, init=False, repr=False)
     _consecutive_format_errors: int = field(default=0, init=False, repr=False)
@@ -425,7 +426,8 @@ class Agent:
         if type(self.memory_index_max_tokens) is not int or self.memory_index_max_tokens <= 0:
             raise ValueError("memory_index_max_tokens must be a positive integer")
         self.skill_manager = SkillManager(self.environment.cwd)
-        self.skill_manager.discover_skills()
+        if self.discover_skills:
+            self.skill_manager.discover_skills()
         if self.max_context_tokens is not None:
             self._input_capacity(self.max_context_tokens)
             if isinstance(self.model, LitellmModel):
