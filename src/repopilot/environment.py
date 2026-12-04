@@ -1,5 +1,4 @@
 import hashlib
-import json
 import os
 import re
 import selectors
@@ -16,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from repopilot.bash_capture import READ_BYTES, BashCapture
+from repopilot.sandbox import SandboxPolicyError, sandbox_command, sandbox_executable
 from repopilot.storage import bash_output_directory, mcp_config_path, project_storage, settings_path
 
 MAX_BASH_COMMAND_SECONDS = 300
@@ -291,22 +291,6 @@ class LocalEnvironment:
         env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
         return env
 
-    def _sandbox_rules(self, scratch: Path, extra_write: Path | None) -> list[str]:
-        writes = [*default_writable_roots(self.cwd), scratch]
-        if extra_write is not None:
-            writes.append(extra_write)
-        rules = [
-            "(allow user-preference-read)", "(allow mach-lookup)",
-            "(allow ipc-posix-shm)", "(allow ipc-posix-sem)",
-            "(allow iokit-open)", "(allow iokit-get-properties)",
-            "(allow sysctl-read)", "(allow file-ioctl)",
-            "(allow file-read*)", "(allow network*)",
-        ]
-        rules.extend(f"(allow file-write* (subpath {json.dumps(str(path))}))" for path in writes)
-        rules.extend(f"(allow file-write* (literal {json.dumps(path)}))"
-                     for path in ("/dev/null", "/dev/zero", "/dev/tty"))
-        return rules
-
     def execute(self, command: str, *, extra_path: Path | None = None,
                 access: str | None = None) -> Observation:
         """在临时沙箱中执行前台 Bash 命令，并等待完成或中断。
@@ -320,7 +304,7 @@ class LocalEnvironment:
             合并 stdout/stderr 及退出码；超时为 124，策略拒绝为 126。
 
         Raises:
-            RuntimeError: 当前平台无法提供 macOS sandbox-exec。
+            RuntimeError: 当前平台无法提供所需的文件系统沙箱。
             ValueError: extra_path 与 access 配置不成对或 access 无效。
             BaseException: 启动失败或执行被中断；已启动的进程会先尝试清理。
         """
@@ -328,11 +312,7 @@ class LocalEnvironment:
         if detached:
             return Observation("Background or detached commands are not supported. Run the command in the foreground; "
                                "RepoPilot will wait for it to finish and Ctrl-C can stop it.\n", 126)
-        sandbox = Path("/usr/bin/sandbox-exec")
-
-        # 当前执行器要求 macOS 和 sandbox-exec
-        if sys.platform != "darwin" or not sandbox.is_file() or not os.access(sandbox, os.X_OK):
-            raise RuntimeError("Unrestricted-network filesystem sandbox requires macOS sandbox-exec.")
+        sandbox = sandbox_executable()
         if (extra_path is None) != (access is None) or access not in (None, "read", "write"):
             raise ValueError("extra_path requires read or write access")
 
@@ -346,60 +326,28 @@ class LocalEnvironment:
         mcp_config = mcp_config_path(home)
         archive_directory = bash_output_directory(self.cwd)
         extra_write = extra_path.resolve() if access == "write" else None
-        if extra_write in {credential_file, settings_file, global_settings_file, mcp_config}:
+        protected = (credential_file, settings_file, global_settings_file, mcp_config)
+        if extra_write in protected:
             return Observation("RepoPilot's configuration cannot be modified by agent commands.\n", 126)
 
         with tempfile.TemporaryDirectory(prefix="repopilot-sandbox-") as directory:
             scratch = Path(directory) / "scratch"
             scratch.mkdir(mode=0o700)
             child_env = self._sandbox_environment(scratch)
-            profile = [
-                # 沙箱配置版本
-                "(version 1)",
-
-                # 默认拒绝所有没有明确授权的操作
-                "(deny default)",
-
-                # 允许执行新进程和创建子进程
-                "(allow process-exec)", "(allow process-fork)",
-
-                # 允许部分进程信息查询和信号操作
-                "(allow process-info* (target same-sandbox))",
-                "(allow signal (target same-sandbox))",
-            ]
-            profile.extend(self._sandbox_rules(scratch, extra_write))
-            profile.append(f"(deny file-write* (literal {json.dumps(str(credential_file))}))")
-            profile.append(f"(deny file-write* (literal {json.dumps(str(settings_file))}))")
-            profile.append(f"(deny file-write* (literal {json.dumps(str(global_settings_file))}))")
-            profile.append(f"(deny file-write* (literal {json.dumps(str(mcp_config))}))")
-            profile.append(f"(deny file-write* (subpath {json.dumps(str(archive_directory))}))")
-            # Protect configuration and archive locations from ancestor renames.
-            profile.extend(f"(deny file-write-unlink (literal {json.dumps(str(parent))}))"
-                           for parent in dict.fromkeys((*mcp_config.parents, *archive_directory.parents)))
-            profile_path = Path(directory) / "profile.sb"
-            profile_path.write_text("\n".join(profile) + "\n")
-            process = subprocess.Popen(
-                [str(sandbox), "-f", str(profile_path), "/bin/bash", "-c", command],
-
-                # 指定子进程的工作目录
-                cwd=self.cwd,
-
-                # 使用经过过滤的环境变量
-                env=child_env,
-
-                # 不允许命令从交互式标准输入读取内容
-                stdin=subprocess.DEVNULL,
-
-                # 捕获命令标准输出
-                stdout=subprocess.PIPE,
-
-                # 将标准错误合并到标准输出
-                stderr=subprocess.STDOUT,
-
-                # 独立进程组使超时和 Ctrl-C 能覆盖此命令启动的子进程。
-                start_new_session=True,
-            )
-            return self._wait_for_command(process)
+            writable = [*default_writable_roots(self.cwd), scratch]
+            if extra_write is not None:
+                writable.append(extra_write)
+            try:
+                with sandbox_command(sandbox, self.cwd, home, scratch, writable,
+                                     protected, archive_directory, command) as arguments:
+                    process = subprocess.Popen(
+                        arguments, cwd=self.cwd, env=child_env,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, start_new_session=True,
+                    )
+                    return self._wait_for_command(process)
+            except SandboxPolicyError as error:
+                return Observation(f"{error}\n", 126)
 
     def _wait_for_command(self, process: subprocess.Popen) -> Observation:
         """Drain a binary pipe, with bounded capture and bounded group cleanup."""

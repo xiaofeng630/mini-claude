@@ -12,6 +12,7 @@ from repopilot.context import ContextSettings
 from repopilot.environment import LocalEnvironment
 from repopilot.mcp import MCPManager
 from repopilot.model import LitellmModel, ReasoningSettings
+from repopilot.sandbox import sandbox_executable
 from repopilot.storage import migrate_legacy_runs, new_session_path, settings_path
 from repopilot.tools import create_default_executor
 
@@ -117,10 +118,10 @@ def main() -> None:
     repo = Path.cwd().resolve()
     model, api_base, api_key, max_context_tokens, context, reasoning = load_settings(
         include_context=True, include_reasoning=True)
-    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
-        raise typer.BadParameter(
-            "Unrestricted-network filesystem sandbox currently requires macOS sandbox-exec"
-        )
+    try:
+        sandbox_executable()
+    except RuntimeError as error:
+        raise typer.BadParameter(str(error)) from error
     task = prompt_task()
     if task is None:
         return

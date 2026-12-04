@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -79,11 +80,11 @@ with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
     assert secret.returncode != 0 and "private-marker" not in secret.output
     assert "other-marker" not in secret.output
 
-    with patch("repopilot.environment.os.access", return_value=False):
+    with patch("repopilot.sandbox.os.access", return_value=False):
         try:
             env.execute("echo should-not-run")
         except RuntimeError as error:
-            assert "sandbox-exec" in str(error)
+            assert ("sandbox-exec" if sys.platform == "darwin" else "Bubblewrap") in str(error)
         else:
             raise AssertionError("Missing filesystem sandbox must fail closed")
 

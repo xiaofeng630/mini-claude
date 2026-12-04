@@ -27,7 +27,8 @@ class ScriptedModel:
         return FinishReply({"role": "assistant", "tool_calls": [{"id": "finish-1", "function": {"name": "finish"}}]}, "Done")
 
 
-with TemporaryDirectory() as directory:
+# The sibling must be outside the system /tmp write grant.
+with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
     root = Path(directory)
     project = root / "project"
     outside = root / "outside"

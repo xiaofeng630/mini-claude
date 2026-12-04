@@ -10,7 +10,26 @@ Python 3.10 or newer is required. In your Python environment:
 python -m pip install -e .
 ```
 
-The filesystem sandbox currently uses macOS's built-in `sandbox-exec`; no separate sandbox package is needed.
+On macOS, RepoPilot uses the built-in `sandbox-exec`. On Linux, install the
+system Bubblewrap package. For Ubuntu 22.04:
+
+```bash
+sudo apt update
+sudo apt install bubblewrap
+```
+
+Linux requires an executable `/usr/bin/bwrap` and permission to create user,
+mount, and PID namespaces. Some container and security profiles restrict these
+operations. Check the launcher on the target host with:
+
+```bash
+/usr/bin/bwrap --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
+  --cap-drop ALL --ro-bind / / --dev /dev --proc /proc -- /bin/true
+```
+
+Shell commands fail closed if the sandbox cannot start. See the
+[Bubblewrap documentation](https://github.com/containers/bubblewrap) for
+namespace and mount behavior.
 
 ## CLI
 
@@ -462,9 +481,21 @@ PYTHONPATH=src python -m pytest -q tests/test_mcp.py tests/test_mcp_failures.py
 
 ## Sandbox permissions
 
-Every model shell command runs through the macOS filesystem sandbox. RepoPilot fails closed if `sandbox-exec` is unavailable. Commands can read all local files and list directories without confirmation, including user-level skill references, credential locations, settings, and session records, subject to the operating system's permissions. No read-path blacklist is applied. The shared `~/.repopilot/settings.json`, old project settings, and `.repopilot.json` retain their existing write protection. Commands can write to the project, `/tmp`, and a fresh temporary directory for that command; other writes require approval. Network access is unrestricted. When Conda is available, RepoPilot appends its `bin` directory to the command PATH without changing the active environment's default Python; use `conda run -n NAME ...` or the environment's Python executable in non-interactive shell commands. Installing packages into a Conda environment outside the project still requires one-command write approval for that environment.
+Every model shell command runs through the platform filesystem sandbox. Commands can read all local files and list directories without confirmation, including user-level skill references, credential locations, settings, and session records, subject to the operating system's permissions. No read-path blacklist is applied. The shared `~/.repopilot/settings.json`, old project settings, and `.repopilot.json` retain their existing write protection. Commands can write to the project, `/tmp`, and a fresh temporary directory for that command; other writes require approval. Network access is unrestricted. When Conda is available, RepoPilot appends its `bin` directory to the command PATH without changing the active environment's default Python; use `conda run -n NAME ...` or the environment's Python executable in non-interactive shell commands. Installing packages into a Conda environment outside the project still requires one-command write approval for that environment.
 
-For writes, deletions, renames, permission changes, or other filesystem modifications outside the writable directories, the model calls `bash_with_access` with one command, a path, and `write`. The CLI shows the command and resolved path, then asks for confirmation. Reads use normal `bash`. Legacy `bash_with_access` calls with `read` execute without prompting, retain the existing access-event format, and grant no write access. The sandbox enforces the filesystem permissions even when a command labeled `read` attempts a write. An approved path applies only to that command; rejecting it returns a denial to the model. Creating a new sibling directory requires requesting write access to its existing parent. Review the full command carefully because it can use the approved path for more than one operation. Approvals are saved in the JSON run record. Sandbox settings are generated for each command rather than written to a persistent global settings file.
+For writes, deletions, renames, permission changes, or other filesystem modifications outside the writable directories, the model calls `bash_with_access` with one command, a path, and `write`. The CLI shows the command and resolved path, then asks for confirmation. Reads use normal `bash`. Legacy `bash_with_access` calls with `read` execute without prompting, retain the existing access-event format, and grant no write access. The sandbox enforces the filesystem permissions even when a command labeled `read` attempts a write. An approved path applies only to that command; rejecting it returns a denial to the model. Creating a new sibling directory requires requesting write access to its existing parent. Review the full command carefully because it can use the approved path for more than one operation. Approvals are saved in the JSON run record. RepoPilot builds the sandbox policy for each command.
+
+On Linux, a write grant must name an existing mountable file or directory.
+Request the existing parent when creating a new external path or replacing an
+external file atomically. Bubblewrap mounts protected configuration and output
+paths read-only, and pins their writable ancestor directories against renames.
+A protected name that is absent may appear as an empty directory while the
+command runs. RepoPilot removes empty temporary mount targets when the command
+finishes. An abrupt RepoPilot process termination can leave those directories
+behind. Concurrent commands that need the same protected paths may need to retry.
+Protected symlinks that touch writable paths and protected configurations
+with hard links cause command setup to fail closed. Linux exposes a private process view under `/proc` and a minimal
+`/dev`. The host network remains accessible.
 
 If the model mistakenly calls `bash_with_access` for a project or `/tmp` write,
 the host resolves the target and recognizes existing permission without prompting.
@@ -533,13 +564,19 @@ raise SystemExit(pytest.main(['-q', 'tests', '--durations=10']))
 PY
 ```
 
-Sandbox integration tests require macOS with `sandbox-exec`. Model responses in the tests are simulated; they do not measure live-provider summary quality or prices.
+`tests/test_sandbox_integration.py` runs with the host kernel, using
+`sandbox-exec` on macOS and Bubblewrap on Linux. Run it on each target platform
+to verify enforcement. The test skips when the platform launcher is unavailable
+and fails if the launcher is present but the host blocks sandbox setup.
+`tests/test_linux_sandbox_policy.py` and `tests/test_environment_policy.py`
+use mocks to check launcher arguments and process handling. Model responses
+in the tests are simulated.
 
 Report what ran, its results, and which related tests or the full suite were not
 run and why. Keep all existing tests and assertions. See the
 [workflow audit](docs/testing-workflow.md) for test organization and timing notes.
 
-The macOS filesystem sandbox restricts shell processes. Backups and recovery are separate features and are not provided by this integration.
+The filesystem sandbox restricts shell processes. Backups and recovery are separate features and are not provided by this integration.
 
 ## Direct-run checks
 
@@ -561,6 +598,7 @@ python tests/test_conversation.py
 python tests/test_task_interrupt.py
 python tests/test_cli_credentials.py
 python tests/test_sandbox.py
+python tests/test_environment.py
 python tests/test_environment_policy.py
 python tests/test_cli_sandbox_prompt.py
 python tests/test_download.py

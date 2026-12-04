@@ -46,7 +46,9 @@ with TemporaryDirectory() as directory:
         assert arguments[0] == "/usr/bin/sandbox-exec"
         return RecordedProcess()
 
-    with patch("pathlib.Path.home", return_value=home), \
+    with patch("repopilot.sandbox.sys.platform", "darwin"), \
+         patch("repopilot.environment.sandbox_executable", return_value=Path("/usr/bin/sandbox-exec")), \
+         patch("pathlib.Path.home", return_value=home), \
          patch.dict(os.environ, {"CONDA_EXE": str(conda / "bin" / "conda")}), \
          patch("repopilot.environment.subprocess.Popen", side_effect=fake_popen):
         environment = LocalEnvironment(project)
@@ -77,7 +79,9 @@ with TemporaryDirectory() as directory:
         if signum == signal.SIGTERM:
             leaked.close_writer()
 
-    with patch("repopilot.environment.subprocess.Popen", return_value=leaked), \
+    with patch("repopilot.sandbox.sys.platform", "darwin"), \
+         patch("repopilot.environment.sandbox_executable", return_value=Path("/usr/bin/sandbox-exec")), \
+         patch("repopilot.environment.subprocess.Popen", return_value=leaked), \
          patch.object(LocalEnvironment, "_signal_process", side_effect=stop_leaked_process) as stop:
         result = LocalEnvironment(project).execute("echo ready")
         assert result.returncode == 126
@@ -101,4 +105,4 @@ with TemporaryDirectory() as directory:
         stop.assert_called_once()
         assert stop.call_args.args[0] is running
 
-print("PASS: sandbox preserves filesystem boundaries while allowing network access")
+print("PASS: macOS sandbox profile and process handling (mock)")

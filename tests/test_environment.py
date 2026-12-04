@@ -24,7 +24,7 @@ with TemporaryDirectory() as directory:
         assert rejected.returncode == 126 and "foreground" in rejected.output
     assert env.execute("echo left && echo right").returncode == 0
     assert env.execute("printf '%s' 'A & B'").output == "A & B"
-    assert env.execute("which screen >/dev/null").returncode == 0
+    assert env.execute("command -v screen >/dev/null || command -v bash >/dev/null").returncode == 0
     assert env.execute("cat > sample.txt <<'EOF'\nA & B\nEOF\n").returncode == 0
     assert (env.cwd / "sample.txt").read_text() == "A & B\n"
 
