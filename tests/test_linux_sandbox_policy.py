@@ -159,7 +159,7 @@ def test_cli_checks_linux_backend_before_prompt(monkeypatch, available):
     monkeypatch.setattr("repopilot.sandbox.sys.platform", "linux")
     monkeypatch.setattr(Path, "is_file", lambda path: path == Path("/usr/bin/bwrap"))
     monkeypatch.setattr("repopilot.sandbox.os.access", lambda *_: available)
-    monkeypatch.setattr(cli, "load_settings", lambda **_: (None,) * 6)
+    monkeypatch.setattr(cli, "load_settings", lambda **_: (None,) * 6 + (True,))
     prompted = []
     monkeypatch.setattr(cli, "prompt_task", lambda: prompted.append(True))
     result = CliRunner().invoke(cli.app)

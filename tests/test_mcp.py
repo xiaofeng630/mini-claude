@@ -332,7 +332,7 @@ class ManagerTests(TemporaryHome):
                 return TextReply({"role": "assistant", "content": "42"}, "42")
 
         from repopilot.context import ContextSettings
-        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
+        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings(), True)),
               patch.object(cli, "LitellmModel", Model), patch.object(Path, "cwd", return_value=self.project),
               patch.object(cli.typer, "confirm", side_effect=AssertionError("MCP must not prompt"))):
             result = CliRunner().invoke(cli.app, [], input="Add 12 and 30\n/exit\n")
@@ -379,7 +379,7 @@ class ManagerTests(TemporaryHome):
     @unittest.skipUnless(MACOS, "CLI requires macOS")
     def test_cli_exception_still_closes_servers(self):
         from repopilot.context import ContextSettings
-        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
+        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings(), True)),
               patch.object(cli, "LitellmModel", side_effect=RuntimeError("mock model setup failed")),
               patch.object(Path, "cwd", return_value=self.project)):
             result = CliRunner().invoke(cli.app, [], input="Add numbers\n")

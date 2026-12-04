@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -70,7 +71,7 @@ class BashInterrupted(KeyboardInterrupt):
 
 @dataclass
 class LocalEnvironment:
-    """在项目写权限边界内执行前台命令，并管理下载及子进程清理。"""
+    """执行前台命令，并管理下载及子进程清理。"""
 
     # Agent 当前工作的项目目录
     cwd: Path
@@ -83,11 +84,14 @@ class LocalEnvironment:
         default_factory=lambda: int(os.getenv("REPOPILOT_BASH_MAX_BYTES", 256 * 1024**2)))
     output_project_bytes: int = field(
         default_factory=lambda: int(os.getenv("REPOPILOT_BASH_PROJECT_BYTES", 1024**3)))
+    sandbox_enabled: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
 
         # 将工作目录转换为规范化的绝对路径
         self.cwd = self.cwd.resolve()
+        if type(self.sandbox_enabled) is not bool:
+            raise ValueError("sandbox_enabled must be a boolean")
         if not 0 < self.output_memory_bytes <= min(MAX_INLINE_BASH_BYTES, self.output_max_bytes):
             raise ValueError("Bash memory threshold must be positive, at most 8 MiB, and within the command limit")
         if self.output_project_bytes <= 0:
@@ -286,25 +290,20 @@ class LocalEnvironment:
                 child_env["PATH"] = os.pathsep.join(filter(None, (current_path, conda_bin)))
         return child_env
 
-    def _sandbox_environment(self, scratch: Path) -> dict[str, str]:
-        env = self._shell_environment()
-        env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
-        return env
-
     def execute(self, command: str, *, extra_path: Path | None = None,
                 access: str | None = None) -> Observation:
-        """在临时沙箱中执行前台 Bash 命令，并等待完成或中断。
+        """执行前台 Bash 命令，并等待完成或中断。默认使用内置沙箱。
 
         Args:
             command: 原始 Shell 文本，拒绝已识别的后台或脱离会话执行方式。
             extra_path: 本次命令额外获准访问的路径。
-            access: 与 extra_path 成对提供；read 不扩大写权限，write 仅放行该路径。
+            access: 与 extra_path 成对提供；在沙箱内，read 不扩大写权限，write 仅放行该路径。
 
         Returns:
             合并 stdout/stderr 及退出码；超时为 124，策略拒绝为 126。
 
         Raises:
-            RuntimeError: 当前平台无法提供所需的文件系统沙箱。
+            RuntimeError: 已启用沙箱，但当前平台无法提供所需的文件系统沙箱。
             ValueError: extra_path 与 access 配置不成对或 access 无效。
             BaseException: 启动失败或执行被中断；已启动的进程会先尝试清理。
         """
@@ -312,42 +311,40 @@ class LocalEnvironment:
         if detached:
             return Observation("Background or detached commands are not supported. Run the command in the foreground; "
                                "RepoPilot will wait for it to finish and Ctrl-C can stop it.\n", 126)
-        sandbox = sandbox_executable()
+        sandbox = sandbox_executable() if self.sandbox_enabled is not False else None
         if (extra_path is None) != (access is None) or access not in (None, "read", "write"):
             raise ValueError("extra_path requires read or write access")
 
-        # 获取当前用户家目录
-        home = Path.home().resolve()
-
-        # 一些需要额外保护的文件
-        credential_file = self.cwd / ".repopilot.json"
-        settings_file = self.cwd / "settings.json"
-        global_settings_file = settings_path(home)
-        mcp_config = mcp_config_path(home)
-        archive_directory = bash_output_directory(self.cwd)
-        extra_write = extra_path.resolve() if access == "write" else None
-        protected = (credential_file, settings_file, global_settings_file, mcp_config)
-        if extra_write in protected:
-            return Observation("RepoPilot's configuration cannot be modified by agent commands.\n", 126)
-
-        with tempfile.TemporaryDirectory(prefix="repopilot-sandbox-") as directory:
-            scratch = Path(directory) / "scratch"
-            scratch.mkdir(mode=0o700)
-            child_env = self._sandbox_environment(scratch)
-            writable = [*default_writable_roots(self.cwd), scratch]
-            if extra_write is not None:
-                writable.append(extra_write)
-            try:
-                with sandbox_command(sandbox, self.cwd, home, scratch, writable,
-                                     protected, archive_directory, command) as arguments:
-                    process = subprocess.Popen(
-                        arguments, cwd=self.cwd, env=child_env,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT, start_new_session=True,
-                    )
-                    return self._wait_for_command(process)
-            except SandboxPolicyError as error:
-                return Observation(f"{error}\n", 126)
+        try:
+            with ExitStack() as stack:
+                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="repopilot-sandbox-"))
+                scratch = Path(directory) / "scratch"
+                scratch.mkdir(mode=0o700)
+                child_env = self._shell_environment()
+                child_env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+                arguments = ["/bin/bash", "-c", command]
+                if sandbox is not None:
+                    home = Path.home().resolve()
+                    protected = (self.cwd / ".repopilot.json", self.cwd / "settings.json",
+                                 settings_path(home), mcp_config_path(home))
+                    extra_write = extra_path.resolve() if access == "write" else None
+                    if extra_write in protected:
+                        return Observation("RepoPilot's configuration cannot be modified by agent commands.\n", 126)
+                    writable = [*default_writable_roots(self.cwd), scratch]
+                    if extra_write is not None:
+                        writable.append(extra_write)
+                    arguments = stack.enter_context(sandbox_command(
+                        sandbox, self.cwd, home, scratch, writable, protected,
+                        bash_output_directory(self.cwd), arguments,
+                    ))
+                process = subprocess.Popen(
+                    arguments, cwd=self.cwd, env=child_env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                return self._wait_for_command(process)
+        except SandboxPolicyError as error:
+            return Observation(f"{error}\n", 126)
 
     def _wait_for_command(self, process: subprocess.Popen) -> Observation:
         """Drain a binary pipe, with bounded capture and bounded group cleanup."""

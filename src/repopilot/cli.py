@@ -21,16 +21,17 @@ app = typer.Typer(add_completion=False)
 
 
 def load_settings(home: Path | None = None, *, include_context: bool = False,
-                  include_reasoning: bool = False) -> tuple:
+                  include_reasoning: bool = False, include_sandbox: bool = False) -> tuple:
     """只读加载共享模型配置，校验 API 地址、上下文窗口和压缩设置。
 
     Args:
         home: 可选用户目录，省略时使用当前用户目录。
         include_context: 为 True 时在返回值末尾附加 ContextSettings。
         include_reasoning: 为 True 时附加 ReasoningSettings，位于可选的 ContextSettings 之后。
+        include_sandbox: 为 True 时在返回值末尾附加内置沙箱开关。
 
     Returns:
-        (model, api_base, api_key, max_context_tokens)，按需附加上下文配置。
+        (model, api_base, api_key, max_context_tokens)，按需附加其他配置。
 
     Raises:
         typer.BadParameter: 文件缺失、不安全、不可读，或配置字段不合法。
@@ -58,6 +59,9 @@ def load_settings(home: Path | None = None, *, include_context: bool = False,
     max_context_tokens = data.get("max_context_tokens")
     if type(max_context_tokens) is not int or max_context_tokens <= 0:
         raise typer.BadParameter("max_context_tokens must be a positive integer in settings.json")
+    sandbox_enabled = data.get("sandbox_enabled", True)
+    if type(sandbox_enabled) is not bool:
+        raise typer.BadParameter("sandbox_enabled must be a JSON boolean in settings.json")
     try:
         context = ContextSettings.from_dict(data.get("context", {}))
         reasoning = ReasoningSettings.from_dict(data.get("reasoning", {}))
@@ -70,6 +74,8 @@ def load_settings(home: Path | None = None, *, include_context: bool = False,
         values += (context,)
     if include_reasoning:
         values += (reasoning,)
+    if include_sandbox:
+        values += (sandbox_enabled,)
     return values
 
 
@@ -116,12 +122,17 @@ def _print_token_usage(result: RunResult) -> None:
 def main() -> None:
     # Typer 会把函数 Docstring 展示在 --help 中，此处用注释保持现有帮助文本。
     repo = Path.cwd().resolve()
-    model, api_base, api_key, max_context_tokens, context, reasoning = load_settings(
-        include_context=True, include_reasoning=True)
-    try:
-        sandbox_executable()
-    except RuntimeError as error:
-        raise typer.BadParameter(str(error)) from error
+    model, api_base, api_key, max_context_tokens, context, reasoning, sandbox_enabled = load_settings(
+        include_context=True, include_reasoning=True, include_sandbox=True)
+    if sandbox_enabled:
+        try:
+            sandbox_executable()
+        except RuntimeError as error:
+            raise typer.BadParameter(str(error)) from error
+    else:
+        typer.echo("WARNING: RepoPilot's built-in filesystem sandbox is disabled. "
+                   "Shell commands run with RepoPilot's filesystem permissions. "
+                   "Use this mode only in an isolated environment.", err=True)
     task = prompt_task()
     if task is None:
         return
@@ -132,7 +143,7 @@ def main() -> None:
     if moved:
         typer.echo(f"Organized {moved} older run record(s) by project")
     typer.echo(f"Run record: {output}")
-    environment = LocalEnvironment(repo)
+    environment = LocalEnvironment(repo, sandbox_enabled=sandbox_enabled)
 
     def approve_access(path: Path, access: str, command: str) -> bool:
         try:

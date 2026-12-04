@@ -147,7 +147,7 @@ class ReadAccessPolicyTests(unittest.TestCase):
                 ])
                 log = self.project / f"session-{legacy}.jsonl"
                 with (patch.object(cli, "load_settings", return_value=(
-                          "openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
+                          "openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings(), True)),
                       patch.object(cli, "LitellmModel", return_value=model),
                       patch.object(cli, "new_session_path", return_value=log),
                       patch.object(cli, "migrate_legacy_runs", return_value=0),

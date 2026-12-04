@@ -157,11 +157,11 @@ def _linux_arguments(sandbox, cwd, home, writable, protected, archive, cleanup):
 @contextmanager
 def sandbox_command(sandbox: Path, cwd: Path, home: Path, scratch: Path,
                     writable: list[Path], protected: tuple[Path, ...],
-                    archive: Path, command: str):
+                    archive: Path, command: list[str]):
     """Keep platform-specific setup alive until the shared command runner exits."""
     with ExitStack() as cleanup:
         if sys.platform == "darwin":
             arguments = _macos_arguments(sandbox, scratch, writable, protected, archive)
         else:
             arguments = _linux_arguments(sandbox, cwd, home, writable, protected, archive, cleanup)
-        yield [*arguments, "/bin/bash", "-c", command]
+        yield [*arguments, *command]

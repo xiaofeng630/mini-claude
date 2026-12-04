@@ -10,15 +10,15 @@ Python 3.10 or newer is required. In your Python environment:
 python -m pip install -e .
 ```
 
-On macOS, RepoPilot uses the built-in `sandbox-exec`. On Linux, install the
-system Bubblewrap package. For Ubuntu 22.04:
+With the default sandbox enabled, RepoPilot uses the built-in `sandbox-exec`
+on macOS and the system Bubblewrap package on Linux. For Ubuntu 22.04:
 
 ```bash
 sudo apt update
 sudo apt install bubblewrap
 ```
 
-Linux requires an executable `/usr/bin/bwrap` and permission to create user,
+The Linux sandbox requires an executable `/usr/bin/bwrap` and permission to create user,
 mount, and PID namespaces. Some container and security profiles restrict these
 operations. Check the launcher on the target host with:
 
@@ -27,7 +27,7 @@ operations. Check the launcher on the target host with:
   --cap-drop ALL --ro-bind / / --dev /dev --proc /proc -- /bin/true
 ```
 
-Shell commands fail closed if the sandbox cannot start. See the
+With the sandbox enabled, shell commands fail closed if it cannot start. See the
 [Bubblewrap documentation](https://github.com/containers/bubblewrap) for
 namespace and mount behavior.
 
@@ -481,7 +481,7 @@ PYTHONPATH=src python -m pytest -q tests/test_mcp.py tests/test_mcp_failures.py
 
 ## Sandbox permissions
 
-Every model shell command runs through the platform filesystem sandbox. Commands can read all local files and list directories without confirmation, including user-level skill references, credential locations, settings, and session records, subject to the operating system's permissions. No read-path blacklist is applied. The shared `~/.repopilot/settings.json`, old project settings, and `.repopilot.json` retain their existing write protection. Commands can write to the project, `/tmp`, and a fresh temporary directory for that command; other writes require approval. Network access is unrestricted. When Conda is available, RepoPilot appends its `bin` directory to the command PATH without changing the active environment's default Python; use `conda run -n NAME ...` or the environment's Python executable in non-interactive shell commands. Installing packages into a Conda environment outside the project still requires one-command write approval for that environment.
+By default, every model shell command runs through the platform filesystem sandbox. Commands can read all local files and list directories without confirmation, including user-level skill references, credential locations, settings, and session records, subject to the operating system's permissions. No read-path blacklist is applied. The shared `~/.repopilot/settings.json`, old project settings, and `.repopilot.json` retain their existing write protection. Commands can write to the project, `/tmp`, and a fresh temporary directory for that command; other writes require approval. Network access is unrestricted. When Conda is available, RepoPilot appends its `bin` directory to the command PATH without changing the active environment's default Python; use `conda run -n NAME ...` or the environment's Python executable in non-interactive shell commands. Installing packages into a Conda environment outside the project still requires one-command write approval for that environment.
 
 For writes, deletions, renames, permission changes, or other filesystem modifications outside the writable directories, the model calls `bash_with_access` with one command, a path, and `write`. The CLI shows the command and resolved path, then asks for confirmation. Reads use normal `bash`. Legacy `bash_with_access` calls with `read` execute without prompting, retain the existing access-event format, and grant no write access. The sandbox enforces the filesystem permissions even when a command labeled `read` attempts a write. An approved path applies only to that command; rejecting it returns a denial to the model. Creating a new sibling directory requires requesting write access to its existing parent. Review the full command carefully because it can use the approved path for more than one operation. Approvals are saved in the JSON run record. RepoPilot builds the sandbox policy for each command.
 
@@ -505,6 +505,27 @@ protected configuration files retain their write restrictions.
 
 For a remote file such as a pretrained model, the agent can use a normal Bash download command or call `download_file` with an HTTPS URL and a new destination inside the project. Both run without a download confirmation. The dedicated tool shows progress and keeps a partial file under `~/.repopilot/projects/<project-id>/downloads/` so a later request for the same URL and destination can resume it. A failed download ends the current task instead of silently changing the training strategy. Download events are saved in the session record.
 
+### Running in an independently isolated environment
+
+If an external boundary such as a dedicated Docker container provides your
+filesystem isolation, add this top-level field to the existing
+`~/.repopilot/settings.json`.
+
+```json
+{
+  "sandbox_enabled": false
+}
+```
+
+Use the JSON boolean `false` to disable the built-in sandbox. Omitting the
+field or setting it to `true` enables the sandbox and its fail-closed behavior.
+With `false`, the CLI prints a security warning at startup and launches
+Bash directly with RepoPilot's filesystem permissions. Project write
+boundaries and write protection for settings and archives then depend on
+the surrounding environment. Calls to `bash_with_access` still follow the
+existing approval workflow. Output capture, timeouts, and process cleanup
+still apply.
+
 ## Large Bash output
 
 Bash captures stdout and stderr in one stream. Small text results are returned
@@ -512,8 +533,8 @@ inline. Above 64 KiB, or when a short result cannot be decoded as text, RepoPilo
 stores the original bytes in `~/.repopilot/projects/<project-id>/bash-outputs/`.
 The tool result and session journal contain the archive path, retained byte count,
 completion status, and a short preview. Bash can read the archive by byte range,
-for example with `head -c`, or search it directly. The sandbox makes this directory
-read-only to commands. The existing context character limit also applies to previews.
+for example with `head -c`, or search it directly. With the sandbox enabled, this directory is read-only
+to commands. The existing context character limit also applies to previews.
 
 Set `REPOPILOT_BASH_MEMORY_BYTES` to change the inline threshold (maximum 8 MiB),
 `REPOPILOT_BASH_MAX_BYTES` to change the per-command archive limit (default 256 MiB),

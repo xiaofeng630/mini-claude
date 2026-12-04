@@ -155,7 +155,7 @@ class SkillOutputTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(), "CLI requires macOS")
     def test_cli_displays_skill_result_without_body(self):
         self.write_skill(self.project)
-        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings())),
+        with (patch.object(cli, "load_settings", return_value=("openai/test", "https://example.test", "fake", 12000, ContextSettings(), ReasoningSettings(), True)),
               patch.object(cli, "LitellmModel", return_value=Model(tool())),
               patch.object(cli, "LocalEnvironment", return_value=SimpleNamespace(cwd=self.project)),
               patch.object(cli, "new_session_path", return_value=self.log),
